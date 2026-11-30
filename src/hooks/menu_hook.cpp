@@ -2209,7 +2209,25 @@ void menu_render_to_desktop(IDXGISwapChain* swapchain)
         ID3D11RenderTargetView* rtv = g_backbufferRtv.Get();
         // Bind only -- do NOT clear, the game's already-rendered frame is there.
         g_ctx->OMSetRenderTargets(1, &rtv, nullptr);
-        ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+        // ImGui works in the window's real client size (its mouse and DisplaySize
+        // come from the window). With the window fitted to the monitor
+        // (FitWindowToMonitor) the backbuffer is larger than that, and Windows
+        // shrinks it into the window: draw the menu scaled up by the same factor so
+        // it lands under the mouse. 1:1 otherwise. Only here -- the headset quad
+        // (menu_render_to_extra_target) is sized to DisplaySize itself.
+        ImDrawData* dd = ImGui::GetDrawData();
+        const ImVec2 oldScale = dd ? dd->FramebufferScale : ImVec2(1.0f, 1.0f);
+        if (dd && dd->DisplaySize.x > 0 && dd->DisplaySize.y > 0) {
+            ComPtr<ID3D11Texture2D> bb;
+            if (SUCCEEDED(swapchain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&bb))) {
+                D3D11_TEXTURE2D_DESC bd{};
+                bb->GetDesc(&bd);
+                dd->FramebufferScale = ImVec2((float)bd.Width / dd->DisplaySize.x,
+                                              (float)bd.Height / dd->DisplaySize.y);
+            }
+        }
+        ImGui_ImplDX11_RenderDrawData(dd);
+        if (dd) dd->FramebufferScale = oldScale;
     }
     LeaveCriticalSection(&g_imguiLock);
 }
