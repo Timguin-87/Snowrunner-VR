@@ -5391,6 +5391,9 @@ void ss_first_eye_present(IDXGISwapChain* swapchain)
         ss_present_eye(eye_source(backbuffer.Get(), (int)(g_onScreenRec.eye & 1)),
                        g_onScreenRec);
         framedump::end_frame();
+        // The single-eye desktop needs its save buffer here too: it was only made on
+        // the AER path, so under Synched Sequential the monitor showed both eyes.
+        ensure_desktop_save(backbuffer.Get());
         if (g.desktopSave) {
             if (g_desktopEye.load() == (g_onScreenRec.eye & 1))
                 g.ctx->CopyResource(g.desktopSave.Get(), backbuffer.Get());
@@ -5646,6 +5649,7 @@ void render_frame(IDXGISwapChain* swapchain)
                 g_ssOrphans.fetch_add(1);
             }
             framedump::end_frame();
+            ensure_desktop_save(backbuffer.Get());   // see ss_first_eye_present()
             if (g.desktopSave) {
                 if ((int)eye == g_desktopEye.load()) g.ctx->CopyResource(g.desktopSave.Get(), backbuffer.Get());
                 else                                 g.ctx->CopyResource(backbuffer.Get(), g.desktopSave.Get());
