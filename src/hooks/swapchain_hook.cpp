@@ -306,11 +306,10 @@ HRESULT STDMETHODCALLTYPE Detour_ResizeBuffers(
 
     DXGI_SWAP_CHAIN_DESC scd{};
     if (SUCCEEDED(hr) && SUCCEEDED(sc->GetDesc(&scd))) {
-        RECT cr{};
-        if (scd.OutputWindow) GetClientRect(scd.OutputWindow, &cr);
-        VRLOG("ResizeBuffers: result hr=0x%08X actual swapchain=%ux%u window client=%ldx%ld",
-              (unsigned)hr, scd.BufferDesc.Width, scd.BufferDesc.Height,
-              cr.right - cr.left, cr.bottom - cr.top);
+        int cw = 0, ch = 0;   // as the game sees it (the window may be fitted smaller)
+        if (scd.OutputWindow) hooks::game_client_size(scd.OutputWindow, cw, ch);
+        VRLOG("ResizeBuffers: result hr=0x%08X actual swapchain=%ux%u window client=%dx%d",
+              (unsigned)hr, scd.BufferDesc.Width, scd.BufferDesc.Height, cw, ch);
     } else {
         VRLOG("ResizeBuffers: result hr=0x%08X", (unsigned)hr);
     }

@@ -3025,11 +3025,20 @@ std::atomic<float> g_submittedHalfH{0.0f};
 // actually drew -- the panel and any tooltip or popup reaching past it
 // (hooks::menu_drawn_rect()) -- rather than the whole (mostly empty)
 // desktop-sized texture.
+// FIXED IN THE ROOM (as RoadCraft VR does it): placed a metre ahead of where you
+// look when the menu opens -- level, no roll -- and left there, so it no longer
+// follows the head. Re-placed every time it opens.
+bool  g_menuAnchored = false;
+Quat  g_menuAnchorQ{0.0f, 0.0f, 0.0f, 1.0f};
+Vec3  g_menuAnchorP{0.0f, 0.0f, 0.0f};
+
 bool build_menu_quad_layer(XrCompositionLayerQuad& quad)
 {
     uint32_t w = 0, h = 0;
-    if (!hooks::menu_wants_quad(w, h) || w == 0 || h == 0)
+    if (!hooks::menu_wants_quad(w, h) || w == 0 || h == 0) {
+        g_menuAnchored = false;   // the next opening places it again
         return false;
+    }
     if (!ensure_menu_swapchain(w, h))
         return false;
 
@@ -3046,8 +3055,11 @@ bool build_menu_quad_layer(XrCompositionLayerQuad& quad)
     }
 
     hooks::menu_render_to_extra_target(g.menuRtvs[idx].Get(), g.ctx.Get());
-    cursoroverlay::draw(g.device.Get(), g.ctx.Get(), g.menuRtvs[idx].Get(),
-                        g.outputWindow, w, h, false);
+    // With the mouse captured, ImGui draws the menu's own cursor; the Windows one
+    // is held in the window's middle and would only be a second, stuck cursor.
+    if (!hooks::menu_mouse_captured())
+        cursoroverlay::draw(g.device.Get(), g.ctx.Get(), g.menuRtvs[idx].Get(),
+                            g.outputWindow, w, h, false);
 
     XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
     xrReleaseSwapchainImage(g.menuSwapchain, &ri);
@@ -3124,6 +3136,34 @@ bool build_menu_quad_layer(XrCompositionLayerQuad& quad)
     quad.pose.orientation = {q.x, q.y, q.z, q.w};
     quad.pose.position = {c.x, c.y, c.z};
     quad.size = {(float)(x1 - x0) * mpp, (float)(y1 - y0) * mpp};
+
+    // Fixed in the room: anchor to the head as it is now, the first frame open.
+    if (!g_menuAnchored) {
+        const XrPosef& a = g.lastView[0].pose;
+        const XrPosef& b = g.lastView[1].pose;
+        const Quat hq{a.orientation.x, a.orientation.y, a.orientation.z, a.orientation.w};
+        const float n = hq.x * hq.x + hq.y * hq.y + hq.z * hq.z + hq.w * hq.w;
+        if (n > 0.5f) {
+            const Vec3 f = rotate(hq, {0.0f, 0.0f, -1.0f});
+            const float yaw = std::atan2(-f.x, -f.z);
+            const float pitch = std::asin((std::max)(-1.0f, (std::min)(1.0f, f.y)));
+            const Quat qy{0.0f, std::sin(yaw * 0.5f), 0.0f, std::cos(yaw * 0.5f)};
+            const Quat qp{std::sin(pitch * 0.5f), 0.0f, 0.0f, std::cos(pitch * 0.5f)};
+            g_menuAnchorQ = mul(qy, qp);   // facing where you look, no roll
+            g_menuAnchorP = {(a.position.x + b.position.x) * 0.5f, (a.position.y + b.position.y) * 0.5f,
+                             (a.position.z + b.position.z) * 0.5f};
+            g_menuAnchored = true;
+        }
+    }
+    if (g_menuAnchored) {
+        // The panel straight ahead of the anchor, at the same distance and with the
+        // same crop offset as the head-locked placement (no render tilt: a quad in
+        // the room is where it is, whatever the eyes were rendered at).
+        const Vec3 rc = rotate(g_menuAnchorQ, {offX, offY, -kQuadDistM});
+        quad.space = g.space;
+        quad.pose.orientation = {g_menuAnchorQ.x, g_menuAnchorQ.y, g_menuAnchorQ.z, g_menuAnchorQ.w};
+        quad.pose.position = {g_menuAnchorP.x + rc.x, g_menuAnchorP.y + rc.y, g_menuAnchorP.z + rc.z};
+    }
     return true;
 }
 
@@ -5391,6 +5431,9 @@ void ss_first_eye_present(IDXGISwapChain* swapchain)
         ss_present_eye(eye_source(backbuffer.Get(), (int)(g_onScreenRec.eye & 1)),
                        g_onScreenRec);
         framedump::end_frame();
+        // The single-eye desktop needs its save buffer here too: it was only made on
+        // the AER path, so under Synched Sequential the monitor showed both eyes.
+        ensure_desktop_save(backbuffer.Get());
         if (g.desktopSave) {
             if (g_desktopEye.load() == (g_onScreenRec.eye & 1))
                 g.ctx->CopyResource(g.desktopSave.Get(), backbuffer.Get());
@@ -5646,6 +5689,7 @@ void render_frame(IDXGISwapChain* swapchain)
                 g_ssOrphans.fetch_add(1);
             }
             framedump::end_frame();
+            ensure_desktop_save(backbuffer.Get());   // see ss_first_eye_present()
             if (g.desktopSave) {
                 if ((int)eye == g_desktopEye.load()) g.ctx->CopyResource(g.desktopSave.Get(), backbuffer.Get());
                 else                                 g.ctx->CopyResource(backbuffer.Get(), g.desktopSave.Get());

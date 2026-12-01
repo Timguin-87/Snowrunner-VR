@@ -63,6 +63,16 @@ add_library(dxgi_proxy SHARED
     src/render/winch_layer.cpp
     src/render/frame_dump.cpp
     src/xr/xr_mirror.cpp
+    # Missing from the published v1.2 list (link errors without them).
+    src/hooks/frame_sync.cpp
+    src/hooks/game_addresses.cpp
+    src/hooks/marker_camera.cpp
+    src/render/dlss.cpp
+    src/render/fsr.cpp
+    src/render/sharpen.cpp
+    src/render/motion_field.cpp
+    src/render/motion_overlay.cpp
+    src/xr/xr_input.cpp
     # Dear ImGui (no CMakeLists.txt upstream; compiled directly into this target)
     ${imgui_SOURCE_DIR}/imgui.cpp
     ${imgui_SOURCE_DIR}/imgui_draw.cpp
@@ -91,6 +101,32 @@ target_compile_definitions(dxgi_proxy PRIVATE
 # DirectInput entry point is reached through a hook, never called directly.
 target_link_libraries(dxgi_proxy PRIVATE minhook openxr_loader d3d11 d3dcompiler
                                         windowscodecs ole32 xinput psapi dxguid)
+
+# --- upscalers (not in the published v1.2 CMakeLists) ---------------------------
+# dlss.cpp / fsr.cpp test SRVR_HAVE_DLSS / SRVR_HAVE_FSR; without an SDK they build as
+# stubs and the Upscaler setting falls back to off.
+#   -DSRVR_DLSS_SDK=<NVIDIA DLSS SDK root>  (github.com/NVIDIA/DLSS: include/, lib/)
+#   -DSRVR_FSR_SDK=<AMD FidelityFX SDK root> (ffx_api headers)
+set(SRVR_DLSS_SDK "" CACHE PATH "NVIDIA DLSS SDK root; empty = build without DLSS")
+set(SRVR_FSR_SDK  "" CACHE PATH "AMD FidelityFX SDK root; empty = build without FSR")
+if(SRVR_DLSS_SDK)
+    target_compile_definitions(dxgi_proxy PRIVATE SRVR_HAVE_DLSS=1)
+    target_include_directories(dxgi_proxy PRIVATE "${SRVR_DLSS_SDK}/include")
+    # Dynamic-CRT flavour, to match /MD above.
+    target_link_libraries(dxgi_proxy PRIVATE "${SRVR_DLSS_SDK}/lib/Windows_x86_64/x64/nvsdk_ngx_d.lib")
+    message(STATUS "DLSS: on (${SRVR_DLSS_SDK})")
+else()
+    target_compile_definitions(dxgi_proxy PRIVATE SRVR_HAVE_DLSS=0)
+    message(STATUS "DLSS: off (no SRVR_DLSS_SDK)")
+endif()
+if(SRVR_FSR_SDK)
+    target_compile_definitions(dxgi_proxy PRIVATE SRVR_HAVE_FSR=1)
+    target_include_directories(dxgi_proxy PRIVATE "${SRVR_FSR_SDK}")
+    message(STATUS "FSR: on (${SRVR_FSR_SDK})")
+else()
+    target_compile_definitions(dxgi_proxy PRIVATE SRVR_HAVE_FSR=0)
+    message(STATUS "FSR: off (no SRVR_FSR_SDK)")
+endif()
 
 # --- tests -------------------------------------------------------------------
 # Host-side only: this links nothing but a header, so it builds and runs on the
