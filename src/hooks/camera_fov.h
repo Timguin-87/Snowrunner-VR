@@ -81,6 +81,16 @@ void camera_fov_on_present();
 // build, so the earlier in the frame it lands the sooner it takes effect.
 void camera_fov_reassert();
 
+// THE FOV THE GAME HANDS SET-PERSPECTIVE, for a camera the culling search found.
+// set-perspective stores its fov argument straight into m_fFOV every frame, so
+// with the game's own value going in, the field held it until the next write --
+// about 0.7 ms a frame, measured -- and culling that ran in that gap saw the
+// game's ~44 deg: distant scenery dropped out at the edges of a head turn, and
+// CameraFovFactor could not help. Given ours here, the narrow value is never
+// stored. Returns fov unchanged for any other camera, on a 2D screen, outside
+// gameplay, during a search, or when fov is not a value set-perspective stores.
+float camera_fov_setperspective(void* cam, float fov);
+
 // How the search is getting on, for the Advanced tab -- the only place that
 // says whether the camera was ever found.
 const char* camera_fov_status();

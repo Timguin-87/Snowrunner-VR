@@ -2427,6 +2427,9 @@ void* detour_setperspective(void* cam, float fov, float aspect, float nearZ, flo
 {
     t_mirrorPerspective =
         reinterpret_cast<uintptr_t>(_ReturnAddress()) - g_moduleBase == g_mirrorPerspRet;
+    // The culling camera gets the culling FOV here, where the game stores it
+    // (camera_fov_setperspective). Mirrors keep theirs.
+    if (!t_mirrorPerspective) fov = camera_fov_setperspective(cam, fov);
     void* ret = real_setperspective(cam, fov, aspect, nearZ, farZ, depthDir, range);
     t_mirrorPerspective = false;
     return ret;
@@ -2750,9 +2753,10 @@ bool install_viewbuild_hook(){
         hook_engine_fn("combine", ga.combine1, reinterpret_cast<void*>(&detour_combine), &real_combine);
     else
         VRLOG("combine hook NOT installed -- its main-camera call site was not found");
-    // Mirrors keep the game's FOV whatever their shape. Without the call site
-    // there is nothing for it to compare against, so it is not worth a hook.
-    if (g_mirrorPerspRet)
+    // Mirrors keep the game's FOV whatever their shape, and the culling camera gets
+    // the culling FOV where the game stores it (camera_fov_setperspective). The
+    // hook is needed for the second even without the mirrors' call site.
+    if (ga.setPerspective)
         hook_engine_fn("camera set-perspective", ga.setPerspective,
                        reinterpret_cast<void*>(&detour_setperspective), &real_setperspective);
     // Small stones and debris at a monitor's distances rather than a third of
