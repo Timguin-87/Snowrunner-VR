@@ -145,6 +145,68 @@ void fit_to_monitor(HWND hwnd, int vw, int vh, int& ww, int& wh)
               "monitor (mouse scaled x%.2f)", vw, vh, cw, ch, float(vw) / float(cw));
 }
 
+// EVERY RESIZE OF THE FITTED WINDOW, whoever asks. The SetWindowPos/MoveWindow
+// detours only see the game's own calls; a live resolution change (the render
+// resolution slider) took the window to the full render size by another route,
+// so the fit is also applied in WM_WINDOWPOSCHANGING, which every resize sends.
+// Only a size larger than the main monitor, or the full render size, is changed:
+// anything that already fits -- the fitted size itself, a drag -- is left alone.
+// Inactive until the first fit (g_virtW set), so the start-up corrective resize,
+// which must reach the full size before the fit is measured, is untouched.
+void fit_window_pos(HWND h, WINDOWPOS* wp)
+{
+    if (!wp || (wp->flags & SWP_NOSIZE) || g_virtW.load() <= 0) return;
+    int fw = 0, fh = 0;
+    frame_of(h, fw, fh);
+    const int cw = wp->cx - fw, ch = wp->cy - fh;
+    if (cw <= 0 || ch <= 0) return;
+    const RECT work = main_work_area();
+    const bool tooBig = cw > (work.right - work.left) - fw || ch > (work.bottom - work.top) - fh;
+    const bool fullSize = cw == g_virtW.load() && ch == g_virtH.load();
+    if (!tooBig && !fullSize) return;
+    int ww = 0, wh = 0;
+    fit_to_monitor(h, cw, ch, ww, wh);
+    if (ww == wp->cx && wh == wp->cy) return;
+    const int askedW = wp->cx, askedH = wp->cy;
+    wp->cx = ww;
+    wp->cy = wh;
+    int x = wp->x, y = wp->y;
+    if (wp->flags & SWP_NOMOVE) {
+        RECT wr{};
+        GetWindowRect(h, &wr);
+        x = wr.left;
+        y = wr.top;
+    }
+    const int wasX = x, wasY = y;
+    place_on_main(x, y, ww, wh);
+    if (!(wp->flags & SWP_NOMOVE) || x != wasX || y != wasY) {
+        wp->x = x;
+        wp->y = y;
+        wp->flags &= ~SWP_NOMOVE;
+    }
+    VRLOG("resolution: window resize to %dx%d kept on the monitor as %dx%d", askedW, askedH, ww, wh);
+}
+
+// After a live resolution change: if the window's real client area is not the
+// fitted size for the new render size, fit it again (the mod's own call, which
+// the detours pass through).
+void refit_main_window(HWND hwnd, int vw, int vh)
+{
+    if (!hwnd || !g_fitWindow.load() || vw <= 0 || vh <= 0) return;
+    RECT cr{};
+    GetClientRect(hwnd, &cr);   // the mod's own call: the real size
+    const int cw = cr.right - cr.left, ch = cr.bottom - cr.top;
+    int ww = 0, wh = 0;
+    fit_to_monitor(hwnd, vw, vh, ww, wh);
+    if (cw == g_realW.load() && ch == g_realH.load()) return;
+    RECT wr{};
+    GetWindowRect(hwnd, &wr);
+    int x = wr.left, y = wr.top;
+    place_on_main(x, y, ww, wh);
+    SetWindowPos(hwnd, nullptr, x, y, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
+    VRLOG("resolution: window client was %dx%d after the resolution change -- fitted again", cw, ch);
+}
+
 // ---- the mouse kept in the window (ConfineMouseToWindow) ----
 // SnowRunner never confines the cursor itself (it does not even import ClipCursor);
 // with a window smaller than the screen the mouse simply walked off it. While the
@@ -301,6 +363,11 @@ LRESULT CALLBACK Detour_WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             break;
         }
     }
+
+    // Any resize of the fitted window stays on the monitor (fit_window_pos). Before
+    // the real handler: DefWindowProc applies the tracking limits to this same struct.
+    if (msg == WM_WINDOWPOSCHANGING && lp && h == g_mainWindow.load() && g_fitWindow.load())
+        fit_window_pos(h, reinterpret_cast<WINDOWPOS*>(lp));
 
     // A fitted window: the game sees its full-size client area (resolution_hook.h).
     // Wheel messages carry SCREEN coordinates, which are real, so they pass as they are.
@@ -685,6 +752,12 @@ void apply_resolution()
         client_size(hwnd, gotW, gotH);
         VRLOG("resolution: the game resized %dx%d -> %dx%d in %llu ms%s", wasW, wasH, gotW, gotH,
               GetTickCount64() - t0, gotW == rw && gotH == rh ? "" : " -- NOT the size asked for");
+        RECT real{};
+        GetClientRect(hwnd, &real);   // the mod's own call: the real size
+        if ((gotW == rw && gotH == rh) || (real.right - real.left == rw && real.bottom - real.top == rh)) {
+            refit_main_window(hwnd, rw, rh);
+            client_size(hwnd, gotW, gotH);   // the game's view again (the full render size)
+        }
     }
 
     // What the window turned out to be, whatever was asked for: a clamped one is
