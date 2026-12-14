@@ -4,6 +4,7 @@
 
 #include <windows.h>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <vector>
 
@@ -180,6 +181,12 @@ constexpr const char* kSigForcePost =
     "?? 89 B5 ?? ?? ?? ?? 0F 57 C0 F3 0F 7F 85 ?? ?? ?? ?? C7 85 ?? ?? ?? ?? 08 00 00 00 "
     "F3 44 0F 11 8D ?? ?? ?? ?? E8 ?? ?? ?? ?? 48 8B C8 48 8D 95 ?? ?? ?? ?? E8";
 constexpr int kForcePostCall = 79;   // the post call's E8
+// The command on the stack: its type stored at one displacement, the force at
+// another, and the first handed to the post call. frame_sync.cpp reads the
+// force 0x10 past the type, so that is what the three have to say.
+constexpr int kForcePostTypeDisp  = 47;
+constexpr int kForcePostValueDisp = 60;
+constexpr int kForcePostArgDisp   = 75;
 // In the same update: `this` into rdi near its start, and the turn's reference
 // direction stored back at +0x30 -- the first field of the force state.
 constexpr const char* kSigTruckThisRdi    = "48 8B F9";
@@ -656,8 +663,12 @@ void resolve()
         uint8_t* e = nullptr;
         if (n == 1 && function_range(hit, b, e)) {
             uint8_t* p = rel32_target(hit + kForcePostCall, 1, 5);
+            int32_t type = 0, value = 0, arg = 0;
+            std::memcpy(&type,  hit + kForcePostTypeDisp,  4);
+            std::memcpy(&value, hit + kForcePostValueDisp, 4);
+            std::memcpy(&arg,   hit + kForcePostArgDisp,   4);
             if (is_function_entry(p) && found_in(b, b + 0x100, kSigTruckThisRdi) &&
-                found_in(b, e, kSigForceStateStore)) {
+                found_in(b, e, kSigForceStateStore) && arg == type && value == type + 0x10) {
                 truck = rva_of(b);
                 post  = rva_of(p);
             }
