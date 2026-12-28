@@ -7,6 +7,7 @@
 #include <MinHook.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstring>
 
 namespace hooks {
@@ -45,20 +46,42 @@ std::atomic<bool> g_nextFrozen{false};
 // A frozen update's OnFrameMove is running, read wherever its work lands.
 std::atomic<bool> g_frozenMove{false};
 
-// FORCE FEEDBACK ACROSS A FROZEN UPDATE. The truck control update turns the
+// FORCE FEEDBACK ACROSS A ZERO TIME STEP. The truck control update turns the
 // truck's yaw since its last run into a rate by multiplying by 1/elapsed, and
-// guards that against NaN only: the game itself passes elapsed 0 only while
+// guards that against NaN only: the game means to pass elapsed 0 only while
 // paused, which skips that code. A frozen update reaches it with 0, and the
 // truck's heading can still differ from the last run's, since physics lands
 // after the update that reads it. A turn then gives an infinite rate; a negative
 // one passes the clamp into a peak and a filter that hold -inf for good, which
 // the wheel gets as full lock (-10000). A vibration's phase, advanced by k/elapsed,
-// goes the same way. So a frozen update runs it with the force state saved and
-// put back, and the commands it posts are dropped: the wheel keeps the last real
-// update's force, and the next real one measures the turn from the last real
-// one, over the time that actually passed.
+// goes the same way. So a zero-step run has the force state saved and put back,
+// and the forces it posts are dropped: the wheel keeps the last real update's,
+// and the next real one measures the turn from the last real one, over the time
+// that actually passed.
+//
+// ANY ZERO STEP, not only a frozen update's. The game zeroes the step from its
+// pause counter at the top of the update and reads the counter again at the
+// force code, so a pause released in between -- a load finishing on another
+// thread -- runs that code with 0 and no freeze anywhere. Its own "stop" is let
+// through: that is what a paused update posts.
+//
+// AND A NET UNDER IT, for whatever else gets there: after every other run the
+// state is checked, anything that is not a sane number is zeroed and logged
+// with the step it happened at, and a constant force that is not one never
+// reaches the wheel. Stuck for good becomes one update of no change.
 constexpr size_t kForceStateOffset = 0x30;   // to +0x6C, see game_addresses.h
-constexpr size_t kForceStateSize   = 0x3C;
+constexpr int    kForceStateFloats = 15;
+// Indices into the state, (offset - 0x30) / 4. The turn's reference direction;
+// the levels the forces are made of, all a fraction of full scale when sane;
+// the vibration's phase and clock, which only have to be numbers.
+constexpr int   kForceDir[]    = {0, 1, 2};
+constexpr int   kForceLevels[] = {3, 4, 11, 12, 13, 14};
+constexpr int   kForceClocks[] = {5, 9};
+constexpr float kForceSane     = 1000.0f;    // full scale is 1
+// A force command: its type first, the constant force's value at +0x10
+// (game_addresses.cpp checks both against the code that fills it in).
+constexpr int kCmdFriction = 6, kCmdConstant = 8;
+constexpr int kCmdValueFloat = 4;
 using PFN_TruckControl = void (*)(void* self, void* arg, float a, float elapsed);
 using PFN_ForcePost    = void (*)(void* queue, const void* cmd);
 PFN_TruckControl real_TruckControl = nullptr;
@@ -66,30 +89,72 @@ PFN_ForcePost    real_ForcePost    = nullptr;
 thread_local bool t_holdPosts = false;
 std::atomic<uint32_t> g_frozenTruckRuns{0};
 std::atomic<uint32_t> g_heldPosts{0};
+std::atomic<uint32_t> g_strayZeroSteps{0};   // forces computed at a zero step, no freeze
+std::atomic<uint32_t> g_forceResets{0};
+std::atomic<uint32_t> g_badForces{0};
+
+// Zeroes what is not a sane number. Returns a bit per float it had to.
+uint32_t mend_force_state(float* f, float& worst)
+{
+    uint32_t bad = 0;
+    auto take = [&](int i) { if (!bad) worst = f[i]; bad |= 1u << i; };
+    for (int i : kForceLevels) if (!(std::fabs(f[i]) <= kForceSane)) take(i);
+    for (int i : kForceClocks) if (!std::isfinite(f[i])) take(i);
+    bool dir = false;
+    for (int i : kForceDir) if (!std::isfinite(f[i])) { take(i); dir = true; }
+    if (dir) for (int i : kForceDir) bad |= 1u << i;
+    for (int i = 0; i < kForceStateFloats; ++i) if (bad & (1u << i)) f[i] = 0.0f;
+    return bad;
+}
 
 void det_TruckControl(void* self, void* arg, float a, float elapsed)
 {
-    if (!self || elapsed != 0.0f || !g_frozenMove.load()) {
+    if (!self) {
         real_TruckControl(self, arg, a, elapsed);
         return;
     }
-    uint8_t* state = static_cast<uint8_t*>(self) + kForceStateOffset;
-    uint8_t saved[kForceStateSize];
-    memcpy(saved, state, sizeof(saved));
-    t_holdPosts = true;
+    float* state = reinterpret_cast<float*>(static_cast<uint8_t*>(self) + kForceStateOffset);
+    if (elapsed == 0.0f) {
+        float saved[kForceStateFloats];
+        memcpy(saved, state, sizeof(saved));
+        t_holdPosts = true;
+        real_TruckControl(self, arg, a, elapsed);
+        t_holdPosts = false;
+        memcpy(state, saved, sizeof(saved));
+        if (g_frozenMove.load() && g_frozenTruckRuns.fetch_add(1) == 0)
+            VRLOG("frame sync: a frozen update ran the truck control -- its force feedback "
+                  "state kept and its wheel forces held back");
+        return;
+    }
     real_TruckControl(self, arg, a, elapsed);
-    t_holdPosts = false;
-    memcpy(state, saved, sizeof(saved));
-    if (g_frozenTruckRuns.fetch_add(1) == 0)
-        VRLOG("frame sync: a frozen update ran the truck control -- its force feedback "
-              "state kept and its wheel commands held back");
+    float worst = 0.0f;
+    if (const uint32_t bad = mend_force_state(state, worst)) {
+        if (g_forceResets.fetch_add(1) < 8)
+            VRLOG("frame sync: force feedback state not sane after a truck control run "
+                  "(elapsed %.6f s, floats 0x%04X, first %g) -- reset", elapsed, bad, worst);
+    }
 }
 
 void det_ForcePost(void* queue, const void* cmd)
 {
-    if (t_holdPosts) {
-        g_heldPosts.fetch_add(1);
-        return;
+    const int type = *static_cast<const int*>(cmd);
+    if (type == kCmdConstant || type == kCmdFriction) {
+        if (t_holdPosts) {
+            g_heldPosts.fetch_add(1);
+            // Outside a frozen update this is the game's own zero-step path.
+            if (type == kCmdConstant && !g_frozenMove.load() &&
+                g_strayZeroSteps.fetch_add(1) == 0)
+                VRLOG("frame sync: the game computed its wheel force with a zero time step "
+                      "outside a frozen update -- state kept, force held back");
+            return;
+        }
+        if (type == kCmdConstant &&
+            !(std::fabs(static_cast<const float*>(cmd)[kCmdValueFloat]) <= kForceSane)) {
+            if (g_badForces.fetch_add(1) < 8)
+                VRLOG("frame sync: a wheel force of %g held back",
+                      static_cast<const float*>(cmd)[kCmdValueFloat]);
+            return;
+        }
     }
     real_ForcePost(queue, cmd);
 }
@@ -202,7 +267,7 @@ void install_frame_sync()
                       &real_ForcePost, kFfbLost) &&
         hook_callback("truck control", a.truckControl,
                       reinterpret_cast<void*>(&det_TruckControl), &real_TruckControl, kFfbLost))
-        VRLOG("frame sync: force feedback guard in -- a frozen update leaves the wheel's "
+        VRLOG("frame sync: force feedback guard in -- a zero time step leaves the wheel's "
               "force alone");
 }
 
@@ -215,8 +280,10 @@ void set_frame_freeze(bool on)
         VRLOG("frame sync: every second update frozen -> %s", on ? "ON" : "OFF");
         if (!on && g_frozenTruckRuns.load())
             VRLOG("frame sync: %u frozen truck control run(s) kept out of the force "
-                  "feedback, %u wheel command(s) held back",
-                  g_frozenTruckRuns.exchange(0), g_heldPosts.exchange(0));
+                  "feedback, %u wheel force(s) held back; this session %u zero step(s) "
+                  "outside a freeze, %u state reset(s), %u force(s) not a sane number",
+                  g_frozenTruckRuns.exchange(0), g_heldPosts.exchange(0),
+                  g_strayZeroSteps.load(), g_forceResets.load(), g_badForces.load());
     }
 }
 

@@ -131,19 +131,30 @@ void log_health(IDXGISwapChain* sc)
             SUCCEEDED(dxgiDev->GetAdapter(&adapter)))
             adapter->QueryInterface(IID_PPV_ARGS(&s_adapter));
     }
-    DXGI_QUERY_VIDEO_MEMORY_INFO vram{};
-    if (s_adapter) s_adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vram);
+    // Local is the card's own memory; non-local is what has gone to system
+    // memory instead, which is where it goes once the card is full.
+    DXGI_QUERY_VIDEO_MEMORY_INFO vram{}, shared{};
+    if (s_adapter) {
+        s_adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vram);
+        s_adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &shared);
+    }
     PROCESS_MEMORY_COUNTERS_EX pm{};
     pm.cb = sizeof(pm);
     GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pm),
                          sizeof(pm));
     const hooks::ShaderTableFill st = hooks::shader_table_fill();
     constexpr double kGB = 1024.0 * 1024.0 * 1024.0;
-    VRLOG("health: VRAM %.2f of %.2f GB budget | process %.2f GB private, %.2f GB working set | "
-          "pixel shaders: %d/%d addresses, %d/%d bound | depth views held %d",
-          vram.CurrentUsage / kGB, vram.Budget / kGB, pm.PrivateUsage / kGB,
-          pm.WorkingSetSize / kGB, st.slots, st.slotCap, st.listed, st.listedCap,
-          hooks::depth_source_view_count());
+    VRLOG("health: VRAM %.2f of %.2f GB budget, %.2f GB in shared memory | process %.2f GB "
+          "private, %.2f GB working set | pixel shaders: %d/%d addresses, %d/%d bound | "
+          "depth views held %d",
+          vram.CurrentUsage / kGB, vram.Budget / kGB, shared.CurrentUsage / kGB,
+          pm.PrivateUsage / kGB, pm.WorkingSetSize / kGB, st.slots, st.slotCap, st.listed,
+          st.listedCap, hooks::depth_source_view_count());
+    if (vram.Budget && vram.CurrentUsage > vram.Budget)
+        VRLOG("health: OVER the video memory budget by %.2f GB -- Windows moves textures to "
+              "system memory from here on, which shows as a lower frame rate until less is "
+              "in use (a lower render resolution or upscaling quality, or a restart)",
+              (vram.CurrentUsage - vram.Budget) / kGB);
 }
 
 HRESULT STDMETHODCALLTYPE Detour_Present(IDXGISwapChain* sc, UINT sync, UINT flags)
