@@ -67,6 +67,14 @@ void menu_hook_on_resize();
 
 bool is_menu_open();
 
+// THE MOUSE, CAPTURED while the menu is open (as RoadCraft VR does it): the Windows
+// cursor is held in the middle of the game window and its movement drives a cursor
+// of the menu's own, drawn by ImGui on the panel -- so it shows in the headset,
+// wherever the panel is. Clicks are read from the buttons, the wheel scrolls. The
+// cursor goes back where it was when the menu closes. True while that is so (the
+// desktop-cursor overlay is then left off the panel).
+bool menu_mouse_captured();
+
 // The rebindable menu-toggle key/combo (config-file-persisted).
 int      menu_toggle_vk();
 void     set_menu_toggle_vk(int vk);

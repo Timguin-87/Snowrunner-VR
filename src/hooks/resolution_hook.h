@@ -56,6 +56,29 @@ void request_resolution_apply();
 // Asked for a while ago and still held back, which is what a load looks like.
 bool resolution_apply_waiting();
 
+// THE DESKTOP WINDOW, FITTED TO THE MONITOR (FitWindowToMonitor, on by default).
+// The forced size is usually taller than the monitor, so the window ran off the
+// screen and the mouse -- which Windows keeps on the screen -- could not reach part
+// of it. The window is now shrunk to the MAIN monitor's work area, same shape, and
+// kept on that monitor (a big virtual display is not needed any more); the
+// swapchain keeps the full size and Windows scales it into the window. The game is
+// told its window is still full size: its own GetClientRect / ScreenToClient /
+// ClientToScreen / MapWindowPoints calls on the main window, and WM_SIZE and mouse
+// message coordinates, are scaled between the real (fitted) and the full client
+// area. Only game-code calls are scaled: this mod, ImGui and the D3D runtime see
+// the real window, so their own cursor maths stays consistent.
+void set_fit_window(bool on);
+bool fit_window_enabled();
+// ConfineMouseToWindow (on by default): while the game window is the active one
+// the cursor is kept inside its client area -- SnowRunner never does this itself.
+// Released while the window is inactive, minimised or being dragged.
+void set_confine_mouse(bool on);
+bool confine_mouse_enabled();
+// The main window's client size as the GAME sees it: the full render size, even
+// while the window on the desktop is fitted smaller. Use this, not GetClientRect,
+// wherever the mod compares the window with the render size.
+void game_client_size(void* hwnd, int& w, int& h);
+
 // (A live ResizeTarget/ResizeBuffers pair behind an "Apply resolution now" button
 // lived here until 2026-08-24. Both calls succeed and the picture does not change,
 // so do not rebuild that: see the note in resolution_hook.cpp.)

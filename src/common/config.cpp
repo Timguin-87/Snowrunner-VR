@@ -422,6 +422,8 @@ struct Settings {
     int      forceResH          = kDefaultForceResH;
     // No resolution has ever been chosen -- see vrcfg::resolution_unset().
     bool     resolutionUnset    = true;
+    bool     fitWindowToMonitor = true;
+    bool     confineMouse       = true;
     bool     cullShaders        = kDefaultCullShaders;
     std::string cullShaderHashes;   // comma-separated 16-digit hex, "" = none
     bool     disableWindows       = kDefaultDisableWindows;
@@ -707,6 +709,20 @@ std::string format_file(const Settings& s)
         "# game cannot be resized, it asks you to restart instead).\n"
         "ForceGameResolution=%s\n"
         "\n"
+        "# FitWindowToMonitor: true, false. The game window is created at\n"
+        "# ForceGameResolution, usually taller than the monitor, so it ran off the\n"
+        "# screen and the mouse could not reach all of it. true = the window is\n"
+        "# shrunk to fit the main monitor and kept on it (same shape; no virtual\n"
+        "# display needed) while the game still renders at\n"
+        "# the full size, and mouse positions are scaled to match. false = the\n"
+        "# window is the full size, as before. Takes effect at the next start.\n"
+        "FitWindowToMonitor=%s\n"
+        "\n"
+        "# ConfineMouseToWindow: true, false. true = while the game window is the\n"
+        "# active one, the mouse cannot leave it (SnowRunner does not do this\n"
+        "# itself). Alt-Tab, clicking another window or minimising releases it.\n"
+        "ConfineMouseToWindow=%s\n"
+        "\n"
         "# ScreenGate: legacy, direct -- how the mod decides which screen you are\n"
         "# on (map / garage / gameplay), which drives the render FOV, the HUD\n"
         "# shrink bypass and whether DIBR shift runs at all.\n"
@@ -814,6 +830,8 @@ std::string format_file(const Settings& s)
         s.headSmoothingMs,
         s.vrControllersAsGamepad ? "true" : "false",
         s.resolutionUnset ? "auto" : size_str(s.forceResW, s.forceResH).c_str(),
+        s.fitWindowToMonitor ? "true" : "false",
+        s.confineMouse ? "true" : "false",
         s.screenGateDirect ? "direct" : "legacy",
         s.cameraFovFactor,
         s.smallObjectDistance,
@@ -1128,6 +1146,18 @@ void init()
         }
     } else anyMissing = true;   // absent -> resolutionUnset keeps its default, true
 
+    if (kv_find(kv, "FitWindowToMonitor", v)) {
+        if (_stricmp(v.c_str(), "true") == 0 || v == "1")       s.fitWindowToMonitor = true;
+        else if (_stricmp(v.c_str(), "false") == 0 || v == "0") s.fitWindowToMonitor = false;
+        else note_invalid("FitWindowToMonitor", v);
+    } else anyMissing = true;
+
+    if (kv_find(kv, "ConfineMouseToWindow", v)) {
+        if (_stricmp(v.c_str(), "true") == 0 || v == "1")       s.confineMouse = true;
+        else if (_stricmp(v.c_str(), "false") == 0 || v == "0") s.confineMouse = false;
+        else note_invalid("ConfineMouseToWindow", v);
+    } else anyMissing = true;
+
     if (kv_find(kv, "ScreenGate", v)) {
         // "fingerprint" was this option's name until the garage/gameplay half
         // stopped coming from shaders. Still accepted so an existing config
@@ -1247,6 +1277,8 @@ void init()
     hooks::set_small_object_distance(s.smallObjectDistance);
     hooks::set_depth_at_resolve(s.depthAtTaaResolve);
     hooks::set_force_resolution(s.forceResW, s.forceResH);
+    hooks::set_fit_window(s.fitWindowToMonitor);
+    hooks::set_confine_mouse(s.confineMouse);
     hooks::set_dump_game_code(s.dumpGameCode);
     g_resolutionUnset.store(s.resolutionUnset);
 
@@ -1344,6 +1376,8 @@ void save()
     s.resolutionUnset = g_resolutionUnset.load();
     s.forceResW = hooks::force_resolution_w();
     s.forceResH = hooks::force_resolution_h();
+    s.fitWindowToMonitor = hooks::fit_window_enabled();
+    s.confineMouse = hooks::confine_mouse_enabled();
     s.cullShaders = hooks::shader_cull_enabled();
     s.cullShaderHashes = hash_list_str();
     s.disableWindows      = hooks::cull_role_enabled(hooks::kCullWindows);

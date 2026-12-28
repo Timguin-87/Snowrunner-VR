@@ -479,4 +479,29 @@ void camera_fov_reassert()
     write_fov();
 }
 
+float camera_fov_setperspective(void* cam, float fov)
+{
+    // set-perspective only stores a positive fov; anything else keeps the old one.
+    if (!cam || !(fov > 0.0f) || g_sweeping.load(std::memory_order_relaxed)) return fov;
+    if (!hooks::drive_camera_live() || xr::flat_screen_active()) return fov;
+    const int n = g_found.load(std::memory_order_acquire);
+    for (int i = 0; i < n && i < kMaxCams; ++i) {
+        if (g_cams[i] != cam) continue;
+        const float deg = xr::render_hfov_deg() * g_factor.load(std::memory_order_relaxed);
+        if (!(deg > 5.0f && deg < 175.0f)) return fov;
+        const float rad = deg / 57.2957795f;
+        // The game's own value is what a 2D screen gets back (restore_game_fov).
+        if (fov != g_ourFov[i].load(std::memory_order_relaxed) && fov > 0.05f && fov < 3.10f)
+            g_gameFov[i].store(fov, std::memory_order_relaxed);
+        g_ourFov[i].store(rad, std::memory_order_relaxed);
+        static std::atomic<bool> s_logged{false};
+        if (!s_logged.exchange(true, std::memory_order_relaxed))
+            VRLOG("CAMERA FOV: set-perspective is given %.2f deg for the culling camera "
+                  "(the game asked %.2f) -- the narrow value is never stored", deg,
+                  fov * 57.2957795f);
+        return rad;
+    }
+    return fov;
+}
+
 } // namespace hooks

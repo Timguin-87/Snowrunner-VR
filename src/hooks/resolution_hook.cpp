@@ -9,7 +9,9 @@
 #include <windows.h>
 #include <MinHook.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <intrin.h>
 
 namespace hooks {
@@ -61,6 +63,191 @@ bool caller_is_exe(void* ret)
 {
     const uintptr_t a = reinterpret_cast<uintptr_t>(ret);
     return g_exeBase && a >= g_exeBase && a < g_exeEnd;
+}
+
+// --------------------------------------------------------------------------
+// the desktop window, fitted to the monitor (see resolution_hook.h)
+// --------------------------------------------------------------------------
+std::atomic<bool> g_fitWindow{true};       // FitWindowToMonitor
+std::atomic<int>  g_virtW{0}, g_virtH{0};  // client size the game asked for (full size)
+std::atomic<int>  g_realW{0}, g_realH{0};  // client size the window really has
+
+bool fit_scaling()
+{
+    return g_virtW.load() > 0 && g_realW.load() > 0 && g_realH.load() > 0 &&
+           (g_virtW.load() != g_realW.load() || g_virtH.load() != g_realH.load());
+}
+float fit_sx() { return float(g_virtW.load()) / float(g_realW.load()); }
+float fit_sy() { return float(g_virtH.load()) / float(g_realH.load()); }
+
+// A game-code call about the main window, while it is fitted: the ones to scale.
+bool game_call_on_main(HWND h, void* ret)
+{
+    return h && h == g_mainWindow.load() && fit_scaling() && caller_is_exe(ret);
+}
+
+// The frame around a client area, for this window's styles.
+void frame_of(HWND hwnd, int& fw, int& fh)
+{
+    RECT r{0, 0, 0, 0};
+    AdjustWindowRectEx(&r, DWORD(GetWindowLongPtrW(hwnd, GWL_STYLE)), GetMenu(hwnd) != nullptr,
+                       DWORD(GetWindowLongPtrW(hwnd, GWL_EXSTYLE)));
+    fw = r.right - r.left;
+    fh = r.bottom - r.top;
+}
+
+// ALWAYS THE MAIN MONITOR. The game puts its window wherever it was last, which
+// with a large virtual display (the old way round the size clamp) is that display;
+// fitting to "the window's monitor" then just fitted it there. The primary monitor
+// is the one at (0,0).
+RECT main_work_area()
+{
+    MONITORINFO mi{sizeof(mi)};
+    GetMonitorInfoW(MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY), &mi);
+    return mi.rcWork;
+}
+
+// Where a window of ww x wh goes: at x,y if it fits on the main monitor's work area
+// there, else at that work area's top-left corner.
+void place_on_main(int& x, int& y, int ww, int wh)
+{
+    const RECT w = main_work_area();
+    if (x < w.left || y < w.top || x + ww > w.right || y + wh > w.bottom) {
+        x = w.left;
+        y = w.top;
+    }
+}
+
+// The game wants a client area of vw x vh: the largest same-shape client that fits
+// the main monitor's work area (or the full size, if that fits). Returns the WINDOW
+// size and records both client sizes for the scaling.
+void fit_to_monitor(HWND hwnd, int vw, int vh, int& ww, int& wh)
+{
+    int fw = 0, fh = 0;
+    frame_of(hwnd, fw, fh);
+    MONITORINFO mi{sizeof(mi)};
+    mi.rcWork = main_work_area();
+    const int aw = (mi.rcWork.right - mi.rcWork.left) - fw;
+    const int ah = (mi.rcWork.bottom - mi.rcWork.top) - fh;
+    float s = 1.0f;
+    if (aw > 0 && ah > 0 && vw > 0 && vh > 0)
+        s = std::fmin(1.0f, std::fmin(float(aw) / float(vw), float(ah) / float(vh)));
+    const int cw = std::max(64, int(float(vw) * s)), ch = std::max(64, int(float(vh) * s));
+    const bool changed = g_virtW.load() != vw || g_virtH.load() != vh || g_realW.load() != cw || g_realH.load() != ch;
+    g_virtW.store(vw);
+    g_virtH.store(vh);
+    g_realW.store(cw);
+    g_realH.store(ch);
+    ww = cw + fw;
+    wh = ch + fh;
+    if (changed)
+        VRLOG("resolution: desktop window -- the game renders %dx%d, shown as %dx%d on the "
+              "monitor (mouse scaled x%.2f)", vw, vh, cw, ch, float(vw) / float(cw));
+}
+
+// EVERY RESIZE OF THE FITTED WINDOW, whoever asks. The SetWindowPos/MoveWindow
+// detours only see the game's own calls; a live resolution change (the render
+// resolution slider) took the window to the full render size by another route,
+// so the fit is also applied in WM_WINDOWPOSCHANGING, which every resize sends.
+// Only a size larger than the main monitor, or the full render size, is changed:
+// anything that already fits -- the fitted size itself, a drag -- is left alone.
+// Inactive until the first fit (g_virtW set), so the start-up corrective resize,
+// which must reach the full size before the fit is measured, is untouched.
+void fit_window_pos(HWND h, WINDOWPOS* wp)
+{
+    if (!wp || (wp->flags & SWP_NOSIZE) || g_virtW.load() <= 0) return;
+    int fw = 0, fh = 0;
+    frame_of(h, fw, fh);
+    const int cw = wp->cx - fw, ch = wp->cy - fh;
+    if (cw <= 0 || ch <= 0) return;
+    const RECT work = main_work_area();
+    const bool tooBig = cw > (work.right - work.left) - fw || ch > (work.bottom - work.top) - fh;
+    const bool fullSize = cw == g_virtW.load() && ch == g_virtH.load();
+    if (!tooBig && !fullSize) return;
+    int ww = 0, wh = 0;
+    fit_to_monitor(h, cw, ch, ww, wh);
+    if (ww == wp->cx && wh == wp->cy) return;
+    const int askedW = wp->cx, askedH = wp->cy;
+    wp->cx = ww;
+    wp->cy = wh;
+    int x = wp->x, y = wp->y;
+    if (wp->flags & SWP_NOMOVE) {
+        RECT wr{};
+        GetWindowRect(h, &wr);
+        x = wr.left;
+        y = wr.top;
+    }
+    const int wasX = x, wasY = y;
+    place_on_main(x, y, ww, wh);
+    if (!(wp->flags & SWP_NOMOVE) || x != wasX || y != wasY) {
+        wp->x = x;
+        wp->y = y;
+        wp->flags &= ~SWP_NOMOVE;
+    }
+    VRLOG("resolution: window resize to %dx%d kept on the monitor as %dx%d", askedW, askedH, ww, wh);
+}
+
+// After a live resolution change: if the window's real client area is not the
+// fitted size for the new render size, fit it again (the mod's own call, which
+// the detours pass through).
+void refit_main_window(HWND hwnd, int vw, int vh)
+{
+    if (!hwnd || !g_fitWindow.load() || vw <= 0 || vh <= 0) return;
+    RECT cr{};
+    GetClientRect(hwnd, &cr);   // the mod's own call: the real size
+    const int cw = cr.right - cr.left, ch = cr.bottom - cr.top;
+    int ww = 0, wh = 0;
+    fit_to_monitor(hwnd, vw, vh, ww, wh);
+    if (cw == g_realW.load() && ch == g_realH.load()) return;
+    RECT wr{};
+    GetWindowRect(hwnd, &wr);
+    int x = wr.left, y = wr.top;
+    place_on_main(x, y, ww, wh);
+    SetWindowPos(hwnd, nullptr, x, y, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
+    VRLOG("resolution: window client was %dx%d after the resolution change -- fitted again", cw, ch);
+}
+
+// ---- the mouse kept in the window (ConfineMouseToWindow) ----
+// SnowRunner never confines the cursor itself (it does not even import ClipCursor);
+// with a window smaller than the screen the mouse simply walked off it. While the
+// game window is the active one, the cursor is clipped to its client area; losing
+// activation, minimising or dragging the window releases it, and the first mouse
+// move over the window puts it back (Windows also drops a clip on its own, e.g.
+// for a UAC prompt).
+std::atomic<bool> g_confineMouse{true};
+std::atomic<bool> g_clipped{false};
+
+void release_mouse()
+{
+    if (g_clipped.exchange(false)) ClipCursor(nullptr);
+}
+
+void confine_mouse(HWND h)
+{
+    if (!g_confineMouse.load() || GetForegroundWindow() != h || IsIconic(h)) {
+        release_mouse();
+        return;
+    }
+    RECT cr{};
+    if (!GetClientRect(h, &cr) || cr.right <= cr.left || cr.bottom <= cr.top) return;
+    POINT tl{cr.left, cr.top}, br{cr.right, cr.bottom};
+    ClientToScreen(h, &tl);   // the mod's own calls: real screen pixels
+    ClientToScreen(h, &br);
+    const RECT want{tl.x, tl.y, br.x, br.y};
+    RECT now{};
+    GetClipCursor(&now);
+    if (!g_clipped.load() || !EqualRect(&now, &want)) {
+        ClipCursor(&want);
+        g_clipped.store(true);
+    }
+}
+
+LPARAM scale_point_lparam(LPARAM lp)
+{
+    int x = short(LOWORD(lp)), y = short(HIWORD(lp));
+    x = int(float(x) * fit_sx());
+    y = int(float(y) * fit_sy());
+    return MAKELPARAM(WORD(short(x)), WORD(short(y)));
 }
 
 // The window-manager ceiling has to clear the requested client size plus the
@@ -148,6 +335,50 @@ LRESULT CALLBACK Detour_WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     // Per-window table first (one array scan, no syscall). Windows born from a
     // class we patched are not in it until their first message, so fall back
     // to the class table via the window's atom and cache the answer.
+    // The mouse kept in the game window (ConfineMouseToWindow).
+    if (h == g_mainWindow.load()) {
+        switch (msg) {
+        case WM_ACTIVATE:
+            if (LOWORD(wp) == WA_INACTIVE) release_mouse();
+            else confine_mouse(h);
+            break;
+        case WM_ENTERSIZEMOVE:
+        case WM_KILLFOCUS:
+            release_mouse();
+            break;
+        case WM_EXITSIZEMOVE:
+        case WM_SETFOCUS:
+        case WM_MOUSEMOVE:
+        case WM_WINDOWPOSCHANGED:
+            confine_mouse(h);
+            break;
+        case WM_SIZE:
+            if (wp == SIZE_MINIMIZED) release_mouse();
+            else confine_mouse(h);
+            break;
+        case WM_NCDESTROY:
+            release_mouse();
+            break;
+        default:
+            break;
+        }
+    }
+
+    // Any resize of the fitted window stays on the monitor (fit_window_pos). Before
+    // the real handler: DefWindowProc applies the tracking limits to this same struct.
+    if (msg == WM_WINDOWPOSCHANGING && lp && h == g_mainWindow.load() && g_fitWindow.load())
+        fit_window_pos(h, reinterpret_cast<WINDOWPOS*>(lp));
+
+    // A fitted window: the game sees its full-size client area (resolution_hook.h).
+    // Wheel messages carry SCREEN coordinates, which are real, so they pass as they are.
+    if (h == g_mainWindow.load() && fit_scaling()) {
+        if (msg == WM_SIZE && lp)
+            lp = MAKELPARAM(WORD(g_virtW.load()), WORD(g_virtH.load()));
+        else if ((msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST && msg != WM_MOUSEWHEEL &&
+                  msg != WM_MOUSEHWHEEL) || msg == WM_MOUSEHOVER)
+            lp = scale_point_lparam(lp);
+    }
+
     WNDPROC orig = orig_proc_for(h);
     if (!orig) {
         orig = class_orig_for_atom(static_cast<ATOM>(GetClassWord(h, GCW_ATOM)));
@@ -308,7 +539,112 @@ HWND WINAPI Detour_CreateWindowExW(DWORD exStyle, LPCWSTR cls, LPCWSTR name, DWO
         VRLOG("resolution: corrective resize to %dx%d -> %dx%d %s", w, h, nowW, nowH,
               (nowW >= w && nowH >= h) ? "OK" : "STILL CLAMPED");
     }
+
+    // Fit it to the monitor. The engine reads the size back with GetClientRect the
+    // moment this returns, and gets the full size from Detour_GetClientRect.
+    if (isMain && g_fitWindow.load()) {
+        RECT cr{};
+        GetClientRect(hwnd, &cr);   // the mod's own call: the real size
+        if (cr.right > 0 && cr.bottom > 0) {
+            int ww = 0, wh = 0;
+            fit_to_monitor(hwnd, cr.right - cr.left, cr.bottom - cr.top, ww, wh);
+            RECT wr{};
+            GetWindowRect(hwnd, &wr);
+            int x = wr.left, y = wr.top;
+            place_on_main(x, y, ww, wh);
+            SetWindowPos(hwnd, nullptr, x, y, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
     return hwnd;
+}
+
+// The game moving or resizing its main window -- its own resize (the live apply
+// below runs it) does exactly this -- is re-fitted to the monitor.
+using PFN_SetWindowPos     = BOOL (WINAPI*)(HWND, HWND, int, int, int, int, UINT);
+using PFN_MoveWindow       = BOOL (WINAPI*)(HWND, int, int, int, int, BOOL);
+using PFN_GetClientRect    = BOOL (WINAPI*)(HWND, LPRECT);
+using PFN_ScreenToClient   = BOOL (WINAPI*)(HWND, LPPOINT);
+using PFN_ClientToScreen   = BOOL (WINAPI*)(HWND, LPPOINT);
+using PFN_MapWindowPoints  = int  (WINAPI*)(HWND, HWND, LPPOINT, UINT);
+PFN_SetWindowPos    real_SetWindowPos    = nullptr;
+PFN_MoveWindow      real_MoveWindow      = nullptr;
+PFN_GetClientRect   real_GetClientRect   = nullptr;
+PFN_ScreenToClient  real_ScreenToClient  = nullptr;
+PFN_ClientToScreen  real_ClientToScreen  = nullptr;
+PFN_MapWindowPoints real_MapWindowPoints = nullptr;
+
+BOOL WINAPI Detour_SetWindowPos(HWND hwnd, HWND after, int x, int y, int cx, int cy, UINT flags)
+{
+    if (g_fitWindow.load() && hwnd && hwnd == g_mainWindow.load() && !(flags & SWP_NOSIZE) &&
+        caller_is_exe(_ReturnAddress())) {
+        int fw = 0, fh = 0, ww = 0, wh = 0;
+        frame_of(hwnd, fw, fh);
+        fit_to_monitor(hwnd, cx - fw, cy - fh, ww, wh);
+        if (!(flags & SWP_NOMOVE)) place_on_main(x, y, ww, wh);
+        return real_SetWindowPos(hwnd, after, x, y, ww, wh, flags);
+    }
+    return real_SetWindowPos(hwnd, after, x, y, cx, cy, flags);
+}
+
+BOOL WINAPI Detour_MoveWindow(HWND hwnd, int x, int y, int cx, int cy, BOOL repaint)
+{
+    if (g_fitWindow.load() && hwnd && hwnd == g_mainWindow.load() && caller_is_exe(_ReturnAddress())) {
+        int fw = 0, fh = 0, ww = 0, wh = 0;
+        frame_of(hwnd, fw, fh);
+        fit_to_monitor(hwnd, cx - fw, cy - fh, ww, wh);
+        place_on_main(x, y, ww, wh);
+        return real_MoveWindow(hwnd, x, y, ww, wh, repaint);
+    }
+    return real_MoveWindow(hwnd, x, y, cx, cy, repaint);
+}
+
+BOOL WINAPI Detour_GetClientRect(HWND h, LPRECT r)
+{
+    const BOOL ok = real_GetClientRect(h, r);
+    if (ok && r && game_call_on_main(h, _ReturnAddress())) {
+        r->left = r->top = 0;
+        r->right = g_virtW.load();
+        r->bottom = g_virtH.load();
+    }
+    return ok;
+}
+
+BOOL WINAPI Detour_ScreenToClient(HWND h, LPPOINT p)
+{
+    const BOOL ok = real_ScreenToClient(h, p);
+    if (ok && p && game_call_on_main(h, _ReturnAddress())) {
+        p->x = LONG(float(p->x) * fit_sx());
+        p->y = LONG(float(p->y) * fit_sy());
+    }
+    return ok;
+}
+
+BOOL WINAPI Detour_ClientToScreen(HWND h, LPPOINT p)
+{
+    if (p && game_call_on_main(h, _ReturnAddress())) {
+        p->x = LONG(float(p->x) / fit_sx());
+        p->y = LONG(float(p->y) / fit_sy());
+    }
+    return real_ClientToScreen(h, p);
+}
+
+int WINAPI Detour_MapWindowPoints(HWND from, HWND to, LPPOINT pts, UINT n)
+{
+    void* ret = _ReturnAddress();
+    const bool fromMain = game_call_on_main(from, ret), toMain = game_call_on_main(to, ret);
+    if (fromMain == toMain || !pts) return real_MapWindowPoints(from, to, pts, n);
+    if (fromMain)
+        for (UINT i = 0; i < n; ++i) {
+            pts[i].x = LONG(float(pts[i].x) / fit_sx());
+            pts[i].y = LONG(float(pts[i].y) / fit_sy());
+        }
+    const int r = real_MapWindowPoints(from, to, pts, n);
+    if (toMain)
+        for (UINT i = 0; i < n; ++i) {
+            pts[i].x = LONG(float(pts[i].x) * fit_sx());
+            pts[i].y = LONG(float(pts[i].y) * fit_sy());
+        }
+    return r;
 }
 
 template <typename Fn>
@@ -371,12 +707,10 @@ BOOL WINAPI Detour_GetMonitorInfoA(HMONITOR mon, LPMONITORINFO mi)
     return ok;
 }
 
+// The size the game renders at, not the (possibly fitted) window's.
 void client_size(HWND hwnd, int& w, int& h)
 {
-    RECT cr{};
-    GetClientRect(hwnd, &cr);
-    w = cr.right - cr.left;
-    h = cr.bottom - cr.top;
+    game_client_size(hwnd, w, h);
 }
 
 // The engine's own resize, to a client size of w x h.
@@ -418,6 +752,12 @@ void apply_resolution()
         client_size(hwnd, gotW, gotH);
         VRLOG("resolution: the game resized %dx%d -> %dx%d in %llu ms%s", wasW, wasH, gotW, gotH,
               GetTickCount64() - t0, gotW == rw && gotH == rh ? "" : " -- NOT the size asked for");
+        RECT real{};
+        GetClientRect(hwnd, &real);   // the mod's own call: the real size
+        if ((gotW == rw && gotH == rh) || (real.right - real.left == rw && real.bottom - real.top == rh)) {
+            refit_main_window(hwnd, rw, rh);
+            client_size(hwnd, gotW, gotH);   // the game's view again (the full render size)
+        }
     }
 
     // What the window turned out to be, whatever was asked for: a clamped one is
@@ -497,6 +837,20 @@ void install_resolution_hooks()
     const bool okClass  = hook_api(L"user32", "RegisterClassW",
                                    &Detour_RegisterClassW, &real_RegisterClassW);
     g_windowHooks.store(okCreate && okClass);
+
+    if (g_fitWindow.load() && okCreate && okClass) {
+        const bool okFit = hook_api(L"user32", "SetWindowPos", &Detour_SetWindowPos, &real_SetWindowPos) &&
+                           hook_api(L"user32", "MoveWindow", &Detour_MoveWindow, &real_MoveWindow) &&
+                           hook_api(L"user32", "GetClientRect", &Detour_GetClientRect, &real_GetClientRect) &&
+                           hook_api(L"user32", "ScreenToClient", &Detour_ScreenToClient, &real_ScreenToClient) &&
+                           hook_api(L"user32", "ClientToScreen", &Detour_ClientToScreen, &real_ClientToScreen) &&
+                           hook_api(L"user32", "MapWindowPoints", &Detour_MapWindowPoints, &real_MapWindowPoints);
+        if (!okFit) g_fitWindow.store(false);   // never half-scaled
+        VRLOG("resolution: desktop window fitted to the monitor (FitWindowToMonitor) -- hooks %s",
+              okFit ? "ok" : "FAILED, window left at full size");
+    } else if (!g_fitWindow.load()) {
+        VRLOG("resolution: desktop window at full size (FitWindowToMonitor=false)");
+    }
     if (sized)
         VRLOG("resolution: forcing %dx%d -- CreateWindowExW hook %s, RegisterClassW hook %s",
               cw, ch, okCreate ? "ok" : "FAILED", okClass ? "ok" : "FAILED");
@@ -570,6 +924,31 @@ bool resolution_apply_waiting()
 // live apply above works because the engine runs its own device reset.
 
 void set_force_resolution(int w, int h) { g_forceW.store(w); g_forceH.store(h); }
+
+// Read at startup only: the hooks it needs go in with the window hooks.
+void set_fit_window(bool on) { g_fitWindow.store(on); }
+bool fit_window_enabled()    { return g_fitWindow.load(); }
+
+void set_confine_mouse(bool on)
+{
+    g_confineMouse.store(on);
+    if (!on) release_mouse();
+}
+bool confine_mouse_enabled() { return g_confineMouse.load(); }
+
+void game_client_size(void* hwnd, int& w, int& h)
+{
+    const HWND hw = static_cast<HWND>(hwnd);
+    if (hw && hw == g_mainWindow.load() && fit_scaling()) {
+        w = g_virtW.load();
+        h = g_virtH.load();
+        return;
+    }
+    RECT cr{};
+    GetClientRect(hw, &cr);
+    w = cr.right - cr.left;
+    h = cr.bottom - cr.top;
+}
 int  force_resolution_w()               { return g_forceW.load(); }
 int  force_resolution_h()               { return g_forceH.load(); }
 

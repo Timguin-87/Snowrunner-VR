@@ -298,7 +298,13 @@ LRESULT CALLBACK Detour_WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     // instant the menu reopened -- exactly the "changes apply as soon as I
     // press Insert" bug. Not feeding it at all while closed means the queue
     // starts clean every time the menu opens.
-    if (open) {
+    // Mouse POSITION and BUTTONS come from the capture (feed_captured_mouse), not
+    // from these messages, whose positions are the held Windows cursor's. The wheel
+    // and the keyboard still go through.
+    const bool capturedMouseMsg =
+        (msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST && msg != WM_MOUSEWHEEL && msg != WM_MOUSEHWHEEL) ||
+        msg == WM_MOUSELEAVE || msg == WM_NCMOUSEMOVE || msg == WM_NCMOUSELEAVE;
+    if (open && !capturedMouseMsg) {
         EnterCriticalSection(&g_imguiLock);
         ImGui_ImplWin32_WndProcHandler(hwnd, msg, wParam, lParam);
         LeaveCriticalSection(&g_imguiLock);
@@ -1803,6 +1809,73 @@ void draw_cull_tab()
 // is placed by it.
 std::atomic<int> g_panelX{0}, g_panelY{0}, g_panelW{0}, g_panelH{0};
 
+// --------------------------------------------------------------------------
+// the mouse, captured while the menu is open (see menu_hook.h)
+// --------------------------------------------------------------------------
+constexpr float kMenuMouseSpeed = 1.5f;      // menu pixels per mouse pixel (as RoadCraft VR)
+std::atomic<bool> g_mouseCaptured{false};
+float g_menuMouseX = 0.0f, g_menuMouseY = 0.0f;   // the menu's cursor, in ImGui pixels
+POINT g_savedCursor{};
+bool  g_savedCursorValid = false;
+
+// The middle of the game window's client area, in screen pixels -- or false while
+// the game is not the active window (alt-tabbed: the mouse is left alone).
+bool game_window_centre(POINT& c)
+{
+    if (!g_hwnd || GetForegroundWindow() != g_hwnd || IsIconic(g_hwnd)) return false;
+    RECT r{};
+    if (!GetClientRect(g_hwnd, &r)) return false;   // the mod's own call: the real window
+    c = {(r.right - r.left) / 2, (r.bottom - r.top) / 2};
+    return ClientToScreen(g_hwnd, &c) != FALSE;
+}
+
+// Called every frame the menu is open, after ImGui_ImplWin32_NewFrame() and before
+// ImGui::NewFrame(): the movement since last frame moves the menu's cursor, and
+// the Windows cursor goes back to the middle.
+void feed_captured_mouse()
+{
+    ImGuiIO& io = ImGui::GetIO();
+    if (!g_mouseCaptured.load()) {
+        // Just opened: remember where the cursor was, start in the panel's middle.
+        g_savedCursorValid = GetCursorPos(&g_savedCursor) != FALSE;
+        const int pw = g_panelW.load(), ph = g_panelH.load();
+        g_menuMouseX = pw > 0 ? (float)g_panelX.load() + pw * 0.5f : io.DisplaySize.x * 0.5f;
+        g_menuMouseY = ph > 0 ? (float)g_panelY.load() + ph * 0.5f : io.DisplaySize.y * 0.5f;
+        POINT c{};
+        if (game_window_centre(c)) SetCursorPos(c.x, c.y);
+        g_mouseCaptured.store(true);
+    }
+    io.MouseDrawCursor = true;   // the cursor is drawn on the panel (the headset has no other)
+    POINT c{}, p{};
+    if (!game_window_centre(c) || !GetCursorPos(&p)) return;
+    const float dx = (float)(p.x - c.x), dy = (float)(p.y - c.y);
+    if (dx != 0.0f || dy != 0.0f) {
+        const float maxX = io.DisplaySize.x > 1.0f ? io.DisplaySize.x - 1.0f : 0.0f;
+        const float maxY = io.DisplaySize.y > 1.0f ? io.DisplaySize.y - 1.0f : 0.0f;
+        g_menuMouseX = (std::min)(maxX, (std::max)(0.0f, g_menuMouseX + dx * kMenuMouseSpeed));
+        g_menuMouseY = (std::min)(maxY, (std::max)(0.0f, g_menuMouseY + dy * kMenuMouseSpeed));
+        SetCursorPos(c.x, c.y);
+    }
+    io.AddMousePosEvent(g_menuMouseX, g_menuMouseY);
+    static bool s_l = false, s_r = false, s_m = false;
+    const bool l = (::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+    const bool r = (::GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+    const bool m = (::GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0;
+    if (l != s_l) io.AddMouseButtonEvent(ImGuiMouseButton_Left, l);
+    if (r != s_r) io.AddMouseButtonEvent(ImGuiMouseButton_Right, r);
+    if (m != s_m) io.AddMouseButtonEvent(ImGuiMouseButton_Middle, m);
+    s_l = l; s_r = r; s_m = m;
+}
+
+// The menu closed: the Windows cursor goes back where it was.
+void release_captured_mouse()
+{
+    if (!g_mouseCaptured.exchange(false)) return;
+    ImGui::GetIO().MouseDrawCursor = false;
+    if (g_savedCursorValid) SetCursorPos(g_savedCursor.x, g_savedCursor.y);
+    g_savedCursorValid = false;
+}
+
 // EVERYTHING THE MENU DREW, as one rect: the panel plus every tooltip, popup
 // and combo list that was up this frame. The headset quad crops to this rather
 // than to the panel alone.
@@ -2181,8 +2254,14 @@ void menu_hook_update()
 
     check_first_run_resolution();
 
-    if (!g_menuOpen.load())
+    if (!g_menuOpen.load()) {
+        if (g_mouseCaptured.load()) {
+            EnterCriticalSection(&g_imguiLock);
+            release_captured_mouse();
+            LeaveCriticalSection(&g_imguiLock);
+        }
         return;
+    }
 
     EnterCriticalSection(&g_imguiLock);
 
@@ -2191,6 +2270,7 @@ void menu_hook_update()
 
     ImGui_ImplDX11_NewFrame();
     ImGui_ImplWin32_NewFrame();
+    feed_captured_mouse();
     ImGui::NewFrame();
     draw_settings_window();
     ImGui::Render();
@@ -2209,10 +2289,30 @@ void menu_render_to_desktop(IDXGISwapChain* swapchain)
         ID3D11RenderTargetView* rtv = g_backbufferRtv.Get();
         // Bind only -- do NOT clear, the game's already-rendered frame is there.
         g_ctx->OMSetRenderTargets(1, &rtv, nullptr);
-        ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+        // ImGui works in the window's real client size (its mouse and DisplaySize
+        // come from the window). With the window fitted to the monitor
+        // (FitWindowToMonitor) the backbuffer is larger than that, and Windows
+        // shrinks it into the window: draw the menu scaled up by the same factor so
+        // it lands under the mouse. 1:1 otherwise. Only here -- the headset quad
+        // (menu_render_to_extra_target) is sized to DisplaySize itself.
+        ImDrawData* dd = ImGui::GetDrawData();
+        const ImVec2 oldScale = dd ? dd->FramebufferScale : ImVec2(1.0f, 1.0f);
+        if (dd && dd->DisplaySize.x > 0 && dd->DisplaySize.y > 0) {
+            ComPtr<ID3D11Texture2D> bb;
+            if (SUCCEEDED(swapchain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&bb))) {
+                D3D11_TEXTURE2D_DESC bd{};
+                bb->GetDesc(&bd);
+                dd->FramebufferScale = ImVec2((float)bd.Width / dd->DisplaySize.x,
+                                              (float)bd.Height / dd->DisplaySize.y);
+            }
+        }
+        ImGui_ImplDX11_RenderDrawData(dd);
+        if (dd) dd->FramebufferScale = oldScale;
     }
     LeaveCriticalSection(&g_imguiLock);
 }
+
+bool menu_mouse_captured() { return g_mouseCaptured.load(); }
 
 bool menu_wants_quad(uint32_t& outW, uint32_t& outH)
 {
