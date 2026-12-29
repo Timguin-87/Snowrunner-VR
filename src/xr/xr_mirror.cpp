@@ -401,7 +401,13 @@ bool    g_uiPinValid = false;
 //                           the plane wherever the headset happened to be
 //                           pointing while the level loaded, and tilted if the
 //                           player was looking down at the time.
-enum : int { kUiPinNone = 0, kUiPinToView = 1, kUiPinToRuntimeForward = 2 };
+//   kUiPinToPlaySpace       the play space's own forward, whatever it is. Asked
+//                           for when the horizon is levelled again.
+//
+// With a tilted play space (Align horizon off) the first two follow it: "level"
+// is level with ITS horizon, and the runtime's forward is the play space's.
+enum : int { kUiPinNone = 0, kUiPinToView = 1, kUiPinToRuntimeForward = 2,
+             kUiPinToPlaySpace = 3 };
 std::atomic<int> g_uiPinRequest{kUiPinToRuntimeForward};
 
 // Set once if the quad's own swapchain cannot be created. It turns the capture
@@ -689,17 +695,53 @@ float     g_relQuat[4] = {0,0,0,1};   // relative head orientation (x,y,z,w), gu
 //
 // Pitch and roll appear in none of them: they always read as the headset's true
 // absolute tilt, so the horizon stays world-locked whatever is recentered.
+//
+// UNLESS "ALIGN HORIZON" IS OFF (g_alignHorizon), for playing lying down. Then
+// the play space may be TILTED: its horizon is wherever the player last put it,
+// and pitch and roll read against that instead of against gravity.
+//
+//   kRecenterTiltToView the head's WHOLE orientation becomes the play space's:
+//                       where it looks is the game's forward, its up is the
+//                       game's up. The "Align playspace" button; it carries
+//                       kRecenterYawToView as well, so everything an explicit
+//                       recenter does happens with it. Ignored while the horizon
+//                       is aligned, which leaves a plain explicit recenter.
+//   kRecenterLevel      drop the tilt and keep the heading. Ticking the box.
+//
+// With a tilted play space the other three mean the same things about ITS
+// horizon: kRecenterYawToView turns it about its own up axis, and
+// kRecenterYawReset faces it down the runtime's forward with the tilt it had.
 enum : int {
-    kRecenterPos       = 1 << 0,
-    kRecenterYawToView = 1 << 1,
-    kRecenterYawReset  = 1 << 2,
+    kRecenterPos        = 1 << 0,
+    kRecenterYawToView  = 1 << 1,
+    kRecenterYawReset   = 1 << 2,
+    kRecenterTiltToView = 1 << 3,
+    kRecenterLevel      = 1 << 4,
 };
 // First valid frame: centre on where the player is, face where their play space
 // faces.
 std::atomic<int> g_recenterRequest{kRecenterPos | kRecenterYawReset};
+// THE PLAY SPACE'S ORIENTATION in the runtime's space: yaw only while the
+// horizon is aligned, any rotation while it is not. Present thread only.
 XrQuaternionf g_originQuat = {0, 0, 0, 1};
 XrVector3f    g_originPos  = {0, 0, 0};
 bool      g_haveOrigin = false;
+
+// ALIGN HORIZON (settings menu, AlignHorizon in the config). On, the default:
+// the play space's horizon is the real one, as it always was. Off: the play
+// space keeps whatever tilt "Align playspace" gave it.
+std::atomic<bool> g_alignHorizon{true};
+// THE TILT ALONE: the play space's orientation with its heading taken off (see
+// heading_only()) -- what is left is how far it leans, and which way, for a
+// player facing the runtime's forward. This is the part worth keeping between
+// sessions: the runtime's forward is the one direction a new session can be
+// expected to share with the last, which is why startup already adopts it.
+// Written by update_head_pose() whenever the play space turns, and by the
+// config before the first frame; identity while the horizon is aligned.
+SRWLOCK g_tiltLock = SRWLOCK_INIT;
+float   g_playspaceTilt[4] = {0.0f, 0.0f, 0.0f, 1.0f};   // x,y,z,w, guarded by g_tiltLock
+// Set when that changes, for whoever saves the config (playspace_tilt_changed()).
+std::atomic<bool> g_tiltChanged{false};
 
 struct Quat { float x, y, z, w; };
 struct Vec3 { float x, y, z; };
@@ -717,6 +759,37 @@ Vec3 rotate(Quat q, Vec3 v)
     Quat p{v.x, v.y, v.z, 0};
     Quat r = mul(mul(q, p), conj(q));
     return {r.x, r.y, r.z};
+}
+
+Quat normalized(Quat q)
+{
+    const float n = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+    if (!(n > 1.0e-6f)) return {0.0f, 0.0f, 0.0f, 1.0f};
+    return {q.x / n, q.y / n, q.z / n, q.w / n};
+}
+
+// THE HEADING OF A TILTED PLAY SPACE: the yaw-only rotation H for which
+// conj(H) * o is tilt alone. For a yaw-only `o` it is `o` itself.
+//
+// The forward axis laid flat, as any heading is -- until it is too steep to
+// have one. Past about 64 degrees up or down it is read off the RIGHT axis
+// instead: reclining pitches the play space about its own right axis, which
+// therefore stays level however far back the player lies, flat on their back
+// included, where forward points at the ceiling. up x right is then the level
+// forward: the way their feet point. The right axis cannot be steep there as
+// well -- the three axes' heights are one unit vector between them -- so
+// whichever is used has at least 0.43 of its length to read a direction from.
+Quat heading_only(Quat o)
+{
+    const Vec3 r = rotate(o, {1, 0, 0});
+    const Vec3 f = rotate(o, {0, 0, -1});
+    float hx, hz;
+    if (std::fabs(f.y) < 0.9f) { hx = f.x; hz = f.z;  }
+    else                       { hx = r.z; hz = -r.x; }   // (0,1,0) x right
+    if (hx * hx + hz * hz < 1.0e-8f) return {0.0f, 0.0f, 0.0f, 1.0f};
+    // {0, sin(a/2), 0, cos(a/2)} takes forward (0,0,-1) to (-sin a, 0, -cos a).
+    const float a = std::atan2(-hx, -hz);
+    return {0.0f, std::sin(a * 0.5f), 0.0f, std::cos(a * 0.5f)};
 }
 
 // Yaw/pitch/roll of a relative head orientation, in the convention the camera
@@ -2503,10 +2576,76 @@ void update_head_pose(XrTime displayTime)
         //
         // The same origin rotates the position offset below, so that was in the
         // wrong frame too by the same amount.
-        if (req & kRecenterYawToView)
-            g_originQuat = {0.0f, std::sin(-yaw0 * 0.5f), 0.0f, std::cos(-yaw0 * 0.5f)};
-        else if (req & kRecenterYawReset)
-            g_originQuat = {0.0f, 0.0f, 0.0f, 1.0f};   // the runtime's own forward
+        const bool level = g_alignHorizon.load();
+        Quat o{g_originQuat.x, g_originQuat.y, g_originQuat.z, g_originQuat.w};
+        // Nothing set yet and the horizon is the player's own: start from the
+        // tilt the config brought, so that whichever request arrives first --
+        // startup's, or a HOME pressed before the headset was tracking -- turns
+        // THAT rather than a level play space, and the saved tilt is not lost.
+        if (!level && !g_haveOrigin) {
+            AcquireSRWLockShared(&g_tiltLock);
+            o = normalized(Quat{g_playspaceTilt[0], g_playspaceTilt[1],
+                                g_playspaceTilt[2], g_playspaceTilt[3]});
+            ReleaseSRWLockShared(&g_tiltLock);
+        }
+        // The box was ticked: the tilt goes, the heading stays. First, so that a
+        // recenter asked for in the same breath starts from the level one.
+        if (req & kRecenterLevel)
+            o = heading_only(o);
+        if (level) {
+            if (req & kRecenterYawToView)
+                o = {0.0f, std::sin(-yaw0 * 0.5f), 0.0f, std::cos(-yaw0 * 0.5f)};
+            else if (req & kRecenterYawReset)
+                o = {0.0f, 0.0f, 0.0f, 1.0f};   // the runtime's own forward
+        } else {
+            // A TILTED PLAY SPACE (see the note at kRecenterTiltToView).
+            if (req & kRecenterTiltToView) {
+                // The head as it is, roll included: lying flat, yaw and roll
+                // are one angle, and nothing short of the whole orientation
+                // says which way up the player is.
+                o = normalized(q);
+            } else if (req & kRecenterYawToView) {
+                // The same recenter, about the play space's OWN up: the yaw
+                // the head has in it is turned into it, and its horizon is
+                // left where it was put. For a level play space this is the
+                // expression above.
+                const Vec3 rf = rotate(mul(conj(o), q), {0, 0, -1});
+                const float yawRel = std::atan2(rf.x, -rf.z);
+                o = normalized(mul(o, Quat{0.0f, std::sin(-yawRel * 0.5f), 0.0f,
+                                           std::cos(-yawRel * 0.5f)}));
+            } else if (req & kRecenterYawReset) {
+                // The runtime's forward, leaning as it last did -- which at
+                // startup is how the config says it leant last session.
+                AcquireSRWLockShared(&g_tiltLock);
+                o = normalized(Quat{g_playspaceTilt[0], g_playspaceTilt[1],
+                                    g_playspaceTilt[2], g_playspaceTilt[3]});
+                ReleaseSRWLockShared(&g_tiltLock);
+            }
+        }
+        g_originQuat = {o.x, o.y, o.z, o.w};
+
+        // The tilt on its own, kept for the config and for the next yaw reset.
+        // Identity whenever the horizon is aligned.
+        {
+            const Quat t = level ? Quat{0.0f, 0.0f, 0.0f, 1.0f}
+                                 : normalized(mul(conj(heading_only(o)), o));
+            AcquireSRWLockExclusive(&g_tiltLock);
+            const float same = t.x * g_playspaceTilt[0] + t.y * g_playspaceTilt[1] +
+                               t.z * g_playspaceTilt[2] + t.w * g_playspaceTilt[3];
+            const bool changed = std::fabs(same) < 1.0f - 1.0e-6f;   // about 0.15 deg
+            if (changed) {
+                g_playspaceTilt[0] = t.x; g_playspaceTilt[1] = t.y;
+                g_playspaceTilt[2] = t.z; g_playspaceTilt[3] = t.w;
+            }
+            ReleaseSRWLockExclusive(&g_tiltLock);
+            if (changed) {
+                g_tiltChanged.store(true);
+                // How far the play space's up is from the real one.
+                const Vec3 up = rotate(o, {0, 1, 0});
+                VRLOG("play space: horizon tilted %.1f deg from the real one",
+                      std::acos(std::fmax(-1.0f, std::fmin(1.0f, up.y))) * 57.2957795f);
+            }
+        }
         // POSITION ALWAYS. Every request carries kRecenterPos; a camera change
         // asks for nothing else, and that is the point -- the world must not
         // swing round underneath the player just because they got into a
@@ -2524,10 +2663,12 @@ void update_head_pose(XrTime displayTime)
         {
             Quat oq0{g_originQuat.x, g_originQuat.y, g_originQuat.z, g_originQuat.w};
             Vec3 rf = rotate(mul(conj(oq0), q), {0, 0, -1});
-            VRLOG("recenter [%s%s%s]: head yaw %.1f deg -> residual %.2f deg",
+            VRLOG("recenter [%s%s%s%s%s]: head yaw %.1f deg -> residual %.2f deg",
                   (req & kRecenterPos)       ? "pos "       : "",
                   (req & kRecenterYawToView) ? "yaw->view " : "",
-                  (req & kRecenterYawReset)  ? "yaw=runtime" : "",
+                  (req & kRecenterYawReset)  ? "yaw=runtime " : "",
+                  (!level && (req & kRecenterTiltToView)) ? "horizon->view " : "",
+                  (req & kRecenterLevel)     ? "horizon=level" : "",
                   yaw0 * 57.2957795f,
                   std::atan2(rf.x, -rf.z) * 57.2957795f);
         }
@@ -2542,6 +2683,11 @@ void update_head_pose(XrTime displayTime)
         // nothing to move.
         if ((req & kRecenterYawToView) && g_uiPlaneMode.load() == kUiPlaneForward)
             g_uiPinRequest.store(kUiPinToView);
+        // Levelling the horizon moves the game's forward off a plane pinned to
+        // the tilted one (on the ceiling, for someone who was lying down), so
+        // that goes back in front of the play space too.
+        else if ((req & kRecenterLevel) && g_uiPlaneMode.load() == kUiPlaneForward)
+            g_uiPinRequest.store(kUiPinToPlaySpace);
 
         // Re-arm the eye-cant latch as well.
         //
@@ -3032,6 +3178,8 @@ bool  g_menuAnchored = false;
 Quat  g_menuAnchorQ{0.0f, 0.0f, 0.0f, 1.0f};
 Vec3  g_menuAnchorP{0.0f, 0.0f, 0.0f};
 
+Quat playspace_level_look(Quat q);   // with level_look(), further down
+
 bool build_menu_quad_layer(XrCompositionLayerQuad& quad)
 {
     uint32_t w = 0, h = 0;
@@ -3150,6 +3298,9 @@ bool build_menu_quad_layer(XrCompositionLayerQuad& quad)
             const Quat qy{0.0f, std::sin(yaw * 0.5f), 0.0f, std::cos(yaw * 0.5f)};
             const Quat qp{std::sin(pitch * 0.5f), 0.0f, 0.0f, std::cos(pitch * 0.5f)};
             g_menuAnchorQ = mul(qy, qp);   // facing where you look, no roll
+            // No roll AS THE PLAY SPACE SEES IT, once that has a horizon of its
+            // own (Align horizon off): upright to someone lying down.
+            if (!g_alignHorizon.load()) g_menuAnchorQ = playspace_level_look(hq);
             g_menuAnchorP = {(a.position.x + b.position.x) * 0.5f, (a.position.y + b.position.y) * 0.5f,
                              (a.position.z + b.position.z) * 0.5f};
             g_menuAnchored = true;
@@ -3269,6 +3420,27 @@ Quat level_look(Quat q)
     const Quat qy{0.0f, std::sin(yaw * 0.5f), 0.0f, std::cos(yaw * 0.5f)};
     const Quat qp{std::sin(pitch * 0.5f), 0.0f, 0.0f, std::cos(pitch * 0.5f)};
     return mul(qy, qp);
+}
+
+// The play space's orientation in the runtime's space (g_originQuat), identity
+// before there is one. Present thread only, like the origin itself.
+Quat playspace_orientation()
+{
+    if (!g_haveOrigin) return {0.0f, 0.0f, 0.0f, 1.0f};
+    return {g_originQuat.x, g_originQuat.y, g_originQuat.z, g_originQuat.w};
+}
+
+// level_look() AGAINST THE PLAY SPACE'S HORIZON instead of the real one: the
+// same look, with no roll as the play space sees it. For someone lying down
+// with the play space aligned to them, that is upright to THEM -- level with
+// gravity would hand them every panel turned on its side, and straight up it
+// has no answer at all. While the horizon is aligned the two are the same
+// thing, and this is level_look() itself.
+Quat playspace_level_look(Quat q)
+{
+    if (g_alignHorizon.load() || !g_haveOrigin) return level_look(q);
+    const Quat o = playspace_orientation();
+    return mul(o, level_look(mul(conj(o), q)));
 }
 
 // THE MAP USES THE SAME DISTANCE AS EVERYTHING ELSE, and can, because of what
@@ -3418,7 +3590,14 @@ void place_ui_plane_quad(XrCompositionLayerQuad& quad, XrTime displayTime,
             if (pinReq == kUiPinNone) pinReq = kUiPinToRuntimeForward;
             // Identity IS the runtime's forward, and it is level by
             // construction -- no pitch to inherit from where the head was held.
-            const Quat lq = (pinReq == kUiPinToView) ? level_look(qh)
+            //
+            // A TILTED PLAY SPACE (Align horizon off) takes the runtime's
+            // place in both: the look is levelled against its horizon, and its
+            // forward is the game's, so that is where the plane belongs.
+            const bool toPlaySpace = pinReq == kUiPinToPlaySpace ||
+                                     (pinReq == kUiPinToRuntimeForward && !g_alignHorizon.load());
+            const Quat lq = (pinReq == kUiPinToView) ? playspace_level_look(qh)
+                          : toPlaySpace              ? playspace_orientation()
                                                      : Quat{0.0f, 0.0f, 0.0f, 1.0f};
             AcquireSRWLockExclusive(&g_uiPinLock);
             g_uiPinPose.orientation = {lq.x, lq.y, lq.z, lq.w};
@@ -3426,7 +3605,9 @@ void place_ui_plane_quad(XrCompositionLayerQuad& quad, XrTime displayTime,
             g_uiPinValid = true;
             ReleaseSRWLockExclusive(&g_uiPinLock);
             VRLOG("ui plane: pinned %s at %.2f %.2f %.2f",
-                  pinReq == kUiPinToView ? "to the head's look" : "to runtime forward (level)",
+                  pinReq == kUiPinToView ? "to the head's look"
+                  : toPlaySpace          ? "to the play space's forward"
+                                         : "to runtime forward (level)",
                   loc.pose.position.x, loc.pose.position.y, loc.pose.position.z);
         }
 
@@ -7549,6 +7730,49 @@ void request_position_recenter()
     // into a different truck is exactly what this used to do wrong.
     g_recenterRequest.fetch_or(kRecenterPos);
 }
+
+bool align_horizon() { return g_alignHorizon.load(); }
+
+void set_align_horizon(bool on)
+{
+    if (g_alignHorizon.exchange(on) == on) return;
+    if (!on) return;   // nothing moves until "Align playspace" is pressed
+    // Back to the real horizon: there is no tilt to keep any more, and the
+    // play space drops the one it has on the next located frame.
+    AcquireSRWLockExclusive(&g_tiltLock);
+    g_playspaceTilt[0] = g_playspaceTilt[1] = g_playspaceTilt[2] = 0.0f;
+    g_playspaceTilt[3] = 1.0f;
+    ReleaseSRWLockExclusive(&g_tiltLock);
+    g_recenterRequest.fetch_or(kRecenterLevel);
+}
+
+void request_align_playspace()
+{
+    // The explicit recenter, with the horizon taken from the head as well. The
+    // tilt half is ignored while the horizon is aligned (update_head_pose()),
+    // which leaves request_recenter().
+    g_recenterRequest.fetch_or(kRecenterPos | kRecenterYawToView | kRecenterTiltToView);
+}
+
+void playspace_tilt(float q[4])
+{
+    q[0] = q[1] = q[2] = 0.0f; q[3] = 1.0f;
+    if (g_alignHorizon.load()) return;
+    AcquireSRWLockShared(&g_tiltLock);
+    for (int i = 0; i < 4; ++i) q[i] = g_playspaceTilt[i];
+    ReleaseSRWLockShared(&g_tiltLock);
+}
+
+void set_playspace_tilt(const float q[4])
+{
+    const Quat t = normalized(Quat{q[0], q[1], q[2], q[3]});
+    AcquireSRWLockExclusive(&g_tiltLock);
+    g_playspaceTilt[0] = t.x; g_playspaceTilt[1] = t.y;
+    g_playspaceTilt[2] = t.z; g_playspaceTilt[3] = t.w;
+    ReleaseSRWLockExclusive(&g_tiltLock);
+}
+
+bool playspace_tilt_changed() { return g_tiltChanged.exchange(false); }
 
 // No-OpenXR fallback: still run the full AER pipeline (default 62mm IPD) so the
 // camera alternates eyes, and drive the single-eye desktop mirror. Lets the

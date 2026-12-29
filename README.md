@@ -29,6 +29,12 @@ Open the menu with **Insert**, or **L3+R3** on a gamepad — both rebindable.
 **HOME** recenters, as does the button at the top of the menu: face the
 direction you want as "forward", then press it.
 
+**Playing lying down:** untick **Align horizon** under that button, look where
+straight ahead should be, and press **Align playspace** beside it. The way you
+are looking becomes the game's forward and its horizon, and it is remembered
+for next time. HOME and Recenter view then keep that horizon. Tick
+**Align horizon** again to go back to the real one.
+
 ## Render options
 
 The first setting under **Recenter view** is the **render method**. Both render one

@@ -540,7 +540,8 @@ void draw_settings_tab()
     // recenter does not reset this: it redefines the runtime's LOCAL space,
     // while this origin is our own snapshot taken inside it.
     // Pitch and roll are deliberately untouched (see update_head_pose): they
-    // should always read as the headset's true absolute tilt.
+    // should always read as the headset's true absolute tilt -- or, with
+    // "Align horizon" off, as its tilt against the play space's own horizon.
     // Under Synched Sequential a stereo pair takes two of the game's frames, so
     // the world moves on at half this rate. Said beside it, since the frame
     // rate alone reads as twice the pair rate the headset gets.
@@ -555,6 +556,36 @@ void draw_settings_tab()
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Sets the game's forward yaw to where you are looking.\n"
                           "Same as the HOME key.");
+
+    // THE HORIZON. Ticked, it is the real one, and the recenter above leaves
+    // pitch and roll alone as it always has. Unticked, the button beside it
+    // comes alive: it is the recenter above with the horizon taken from the
+    // head as well, so someone lying down gets a level world to look at.
+    // Unticking moves nothing by itself; ticking it again puts the horizon
+    // back (xr::set_align_horizon()).
+    bool alignHorizon = xr::align_horizon();
+    if (ImGui::Checkbox("Align horizon", &alignHorizon)) {
+        xr::set_align_horizon(alignHorizon);
+        vrcfg::save();
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("On: the game's horizon is the real one.\n"
+                          "Off: \"Align playspace\" sets it instead, for playing\n"
+                          "lying down. Turning this back on levels it again.");
+    ImGui::SameLine();
+    ImGui::BeginDisabled(alignHorizon);
+    // The tilt it produces is saved a frame later, once the head has been read
+    // (menu_hook_update): there is nothing to save yet at the click.
+    if (ImGui::Button("Align playspace", ImVec2(-1.0f, 0.0f)))
+        xr::request_align_playspace();
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("%s", alignHorizon
+            ? "Turn off \"Align horizon\" to use this."
+            : "Look where straight ahead should be, then press. That\n"
+              "becomes the game's forward and its horizon, so you can\n"
+              "play lying down. Also recenters, like the button above.\n"
+              "Recenter view and HOME keep this horizon afterwards.");
     ImGui::Separator();
 
     // THE RENDER METHOD FIRST: it decides what else there is to set. Synched
@@ -2253,6 +2284,13 @@ void menu_hook_update()
     }
 
     check_first_run_resolution();
+
+    // The play space's tilt (Align playspace, or HOME while it is tilted) is
+    // only known once the head has been read, later in the Present it was asked
+    // for in -- so it is saved here, on the next one. Menu open or not: HOME
+    // works with it closed.
+    if (xr::playspace_tilt_changed())
+        vrcfg::save();
 
     if (!g_menuOpen.load()) {
         if (g_mouseCaptured.load()) {

@@ -399,6 +399,11 @@ struct Settings {
     float    mapUiScale         = kDefaultMapUiScale;
     bool     hideHud            = kDefaultHideHud;
     float    verticalRecenter   = kDefaultVerticalRecenter;
+    // The play space's horizon is the real one (xr::align_horizon()). On is how
+    // it has always been; off is for playing lying down, and playspaceTilt is
+    // then how the play space leans (x,y,z,w -- xr::playspace_tilt()).
+    bool     alignHorizon       = true;
+    float    playspaceTilt[4]   = {0.0f, 0.0f, 0.0f, 1.0f};
     int      mapRender          = kDefaultMapRender;
     int      garageRender       = kDefaultGarageRender;
     bool     offcenterProjection = kDefaultOffcenterProjection;
@@ -593,6 +598,18 @@ std::string format_file(const Settings& s)
         "# the game camera and the image together, on top of the headset's own\n"
         "# offset: it moves where the picture sits, never where the world is.\n"
         "VerticalRecenter=%.4f\n"
+        "# AlignHorizon: true, false. true = the game's horizon is the real one.\n"
+        "# false = for playing lying down: the \"Align playspace\" button beside\n"
+        "# it in the menu makes the way you are looking the game's forward AND\n"
+        "# its level, and the horizon stays there. HOME and Recenter view then\n"
+        "# turn the view about that tilted play space's own up axis, and the\n"
+        "# orbit camera's HorizonLock locks to its horizon.\n"
+        "AlignHorizon=%s\n"
+        "# PlayspaceTilt: written by the Align playspace button -- how the play\n"
+        "# space leans, as a rotation (x,y,z,w), so the next session starts the\n"
+        "# same way, facing the headset's own forward. 0,0,0,1 is level. Not\n"
+        "# meant to be edited by hand, and ignored while AlignHorizon is true.\n"
+        "PlayspaceTilt=%.6f,%.6f,%.6f,%.6f\n"
         "# RenderMap / RenderGarage: 3D, 2D. 3D is the stereo world. 2D shows\n"
         "# that screen as a flat panel instead -- the frame on a plane, both\n"
         "# eyes the same image, placed and sized by the UI plane settings\n"
@@ -816,6 +833,8 @@ std::string format_file(const Settings& s)
         s.uiPlaneDistance,
         s.renderFovScale, s.mapUiScale,
         s.verticalRecenter,
+        s.alignHorizon ? "true" : "false",
+        s.playspaceTilt[0], s.playspaceTilt[1], s.playspaceTilt[2], s.playspaceTilt[3],
         xr::screen_render_mode_key(s.mapRender),
         xr::screen_render_mode_key(s.garageRender),
         s.offcenterProjection ? "true" : "false",
@@ -1044,6 +1063,34 @@ void init()
         if (parse_float(v, f) && f >= -0.5f && f <= 0.5f) s.verticalRecenter = f; else note_invalid("VerticalRecenter", v);
     } else anyMissing = true;
 
+    if (kv_find(kv, "AlignHorizon", v)) {
+        if (_stricmp(v.c_str(), "true") == 0 || v == "1")       s.alignHorizon = true;
+        else if (_stricmp(v.c_str(), "false") == 0 || v == "0") s.alignHorizon = false;
+        else note_invalid("AlignHorizon", v);
+    } else anyMissing = true;
+
+    if (kv_find(kv, "PlayspaceTilt", v)) {
+        // Four numbers that make a rotation: anything else -- too few, not
+        // numbers, or nowhere near unit length -- is not one.
+        constexpr size_t kEnd = std::string::npos;
+        float q[4] = {};
+        int n = 0;
+        size_t at = 0, comma = 0;
+        bool ok = true;
+        while (ok && n < 4) {
+            comma = v.find(',', at);
+            ok = parse_float(trim(v.substr(at, comma == kEnd ? kEnd : comma - at)), q[n]);
+            ++n;
+            if (comma == kEnd) break;   // that was the last number
+            at = comma + 1;
+        }
+        const float len2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+        // comma == kEnd: the fourth number was the last thing on the line.
+        if (ok && n == 4 && comma == kEnd && len2 > 0.8f && len2 < 1.25f)
+            for (int i = 0; i < 4; ++i) s.playspaceTilt[i] = q[i];
+        else note_invalid("PlayspaceTilt", v);
+    } else anyMissing = true;
+
     if (kv_find(kv, "RenderMap", v)) {
         int m;
         if (xr::screen_render_mode_from_key(v.c_str(), m)) s.mapRender = m;
@@ -1257,6 +1304,10 @@ void init()
     xr::set_render_fov_scale(s.renderFovScale);
     xr::set_map_ui_scale(s.mapUiScale);
     xr::set_vertical_recenter(s.verticalRecenter);
+    // The switch first: turning it ON clears the tilt, so the tilt goes in
+    // after it, and only when there is one to keep.
+    xr::set_align_horizon(s.alignHorizon);
+    if (!s.alignHorizon) xr::set_playspace_tilt(s.playspaceTilt);
     xr::set_map_render_mode(s.mapRender);
     xr::set_garage_render_mode(s.garageRender);
     xr::set_offcenter_projection(s.offcenterProjection);
@@ -1346,6 +1397,8 @@ void save()
     s.renderFovScale  = xr::render_fov_scale();
     s.mapUiScale      = xr::map_ui_scale();
     s.verticalRecenter = xr::vertical_recenter();
+    s.alignHorizon = xr::align_horizon();
+    xr::playspace_tilt(s.playspaceTilt);   // identity while the horizon is aligned
     s.mapRender    = xr::map_render_mode();
     s.garageRender = xr::garage_render_mode();
     s.offcenterProjection = xr::offcenter_projection();

@@ -563,8 +563,37 @@ float render_hfov_deg();
 //   * the play-space POSITION centre moves to the head,
 //   * the game's forward YAW becomes the direction the head is facing,
 //   * a world-pinned UI plane re-pins straight ahead.
-// Pitch and roll are never recentered, so the horizon stays world-locked.
+// Pitch and roll are never recentered, so the horizon stays world-locked --
+// or, with align_horizon() off, locked to the play space's own horizon: the
+// yaw is then turned about the play space's up axis rather than the real one.
 void request_recenter();
+
+// ALIGN HORIZON. On (the default): the play space's horizon is the real one,
+// and nothing can tilt it. Off: the play space keeps the horizon
+// request_align_playspace() last gave it, for playing lying down. Everything
+// that reads the head -- the camera, orbit's horizon lock, the recenter, the
+// pinned UI plane and the settings panel -- then reads it against that horizon.
+// Turning it off changes nothing by itself; turning it on levels the play
+// space again, keeping its heading.
+bool align_horizon();
+void set_align_horizon(bool on);
+
+// THE EXPLICIT RECENTER, PLUS THE HORIZON: the head's whole orientation becomes
+// the play space's, so the way it looks is the game's forward and level --
+// pitch and roll included. Everything request_recenter() does happens too.
+// With align_horizon() on it IS request_recenter().
+void request_align_playspace();
+
+// The play space's tilt with its heading taken off, as a quaternion (x,y,z,w):
+// what the config keeps, so a session starts leaning the way the last one did,
+// facing the runtime's forward. Identity while align_horizon() is on. The
+// setter is for the config, before the first frame.
+void playspace_tilt(float q[4]);
+void set_playspace_tilt(const float q[4]);
+
+// True once after the tilt has changed, which is a frame or more after it was
+// asked for: when the config should be saved again. Present thread.
+bool playspace_tilt_changed();
 
 // POSITION ONLY -- for camera-mode changes and teleports, which must not swing
 // the world round. Startup does neither of these: it takes the current position
