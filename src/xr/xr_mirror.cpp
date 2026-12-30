@@ -7599,9 +7599,16 @@ bool render_eye_frustum_tan(int eye, float& tl, float& tr, float& tu, float& td)
     return true;
 }
 
-// Which eye this Present is rendering for real -- the other one is synthesized.
-// Needed by the projection builder, which has to know whose frustum to write.
-int render_eye() { return present_route_eye(); }
+// THE EYE OF THE BUILD IN PROGRESS, for PROJ LOCK's off-centre frustum. It used
+// to return present_route_eye() -- the eye of the image at the LAST Present --
+// which in gameplay is the previous frame's, i.e. the other eye, whenever that
+// Present landed before this build's projection. The game builds its camera on
+// its own thread, so which one came first was a race: the off-centre frustum
+// was sometimes this eye's and sometimes the partner's, and every frame drawn
+// with the partner's sat a quarter of the image off on the lens. g_frameEye is
+// what advance_aer_parity() set at the start of THIS build -- the same value the
+// eye offset, the cant (head_look) and the build record use.
+int render_eye() { return g_frameEye.load() & 1; }
 float debug_eye_cant_deg() { return g_debugCantDeg.load(); }
 
 void set_debug_eye_cant_deg(float deg)
