@@ -844,7 +844,7 @@ struct Camera {
     float  nearZ, farZ, vfov;   // metres, metres, radians -- for FSR 3's depth tests
 };
 
-bool read_camera(Camera& c)
+bool read_camera(Camera& c, int eye)
 {
     float view[16], vp[16], vpPrev[16];
     if (!hooks::main_camera_matrices(view, vp, vpPrev)) return false;
@@ -858,6 +858,22 @@ bool read_camera(Camera& c)
     if (std::fabs(w32) < 1e-9) return false;
     c.jx = P.m[2] / w32;
     c.jy = P.m[6] / w32;
+    // OFF-CENTRE PROJECTION writes its per-eye shear into the same two slots
+    // the jitter lives in (PROJ LOCK, viewbuild_hook.cpp: m[8]/m[9] in the
+    // game's row-vector form, m[2]/m[6] here). Left in, a 14 deg asymmetric
+    // eye reads as a ~150 px "jitter", fails the sub-pixel check in
+    // evaluate(), and the eye is handed back to the game's own TAA -- which
+    // blends the two eyes' opposite shears into two ghost copies at the
+    // sides. Take this eye's shear back off: what is left is the jitter, and
+    // vpU below keeps the shear, which IS part of the camera.
+    if (xr::offcenter_projection()) {
+        float tl = 0.0f, tr = 0.0f, tu = 0.0f, td = 0.0f;
+        if (xr::render_eye_frustum_tan(eye, tl, tr, tu, td) &&
+            std::fabs(tl - tr) > 1.0e-6f && std::fabs(td - tu) > 1.0e-6f) {
+            c.jx -= (double)((tl + tr) / (tl - tr));
+            c.jy -= (double)((td + tu) / (td - tu));
+        }
+    }
     c.vpU = c.vpJ;
     for (int k = 0; k < 4; ++k) {
         c.vpU.m[k]     -= c.jx * c.vpJ.m[12 + k];
@@ -1147,7 +1163,7 @@ bool replace_taa_resolve(ID3D11DeviceContext* ctx, unsigned vertexCount)
     if (vr != g.lastVr) { g.lastVr = vr; g.resetAll = true; }
 
     Camera cam;
-    if (!read_camera(cam)) {
+    if (!read_camera(cam, eye)) {
         set_status("no camera matrices readable -- game TAA left running");
         return false;
     }
