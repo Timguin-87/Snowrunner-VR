@@ -664,7 +664,12 @@ void capture_if_pass_ended(ID3D11DeviceContext* ctx, ID3D11Texture2D* previously
 
     D3D11_TEXTURE2D_DESC d{};
     previouslyBound->GetDesc(&d);
-    if ((UINT64)d.Width * d.Height < kMinDepthArea || d.SampleDesc.Count > 1) return;
+    // The floor is for whatever is not the scene. An upscaler's low modes render
+    // the scene itself below it: 608x608 at Ultra Performance, which then had no
+    // depth at all, and no 6-DoF warp.
+    const UINT64 sceneArea = (UINT64)g_renderW.load() * g_renderH.load();
+    const UINT64 minArea = sceneArea && sceneArea < kMinDepthArea ? sceneArea : kMinDepthArea;
+    if ((UINT64)d.Width * d.Height < minArea || d.SampleDesc.Count > 1) return;
 
     // THE SCENE DEPTH IS THE RENDER SIZE ROUNDED UP, not exactly equal to it.
     //
