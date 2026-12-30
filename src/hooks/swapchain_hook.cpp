@@ -247,7 +247,10 @@ HRESULT STDMETHODCALLTYPE Detour_Present(IDXGISwapChain* sc, UINT sync, UINT fla
             // Not gated on DIBR shift: the UI layer feeds a composition layer
             // now, and that applies either way. xr::ui_plane_wanted() is the
             // whole condition -- see ui_layer.hpp.
-            uilayer::update(dev.Get(), cw, ch, xr::ui_plane_wanted());
+            // At the size shown, not the size rendered -- see ui_layer.hpp.
+            uint32_t lw = cw, lh = ch;
+            xr::upscale_canvas(lw, lh);
+            uilayer::update(dev.Get(), cw, ch, lw, lh, xr::ui_plane_wanted());
             smudgelayer::update(dev.Get(), cw, ch, xr::dibr_shift_active());
             // Same gate, same reason: the winch markers only need taking out
             // of the scene when something is about to depth-reproject it.

@@ -5,6 +5,7 @@
 #include <windows.h>
 #include <wrl/client.h>
 #include <atomic>
+#include <cmath>
 #include <cstring>
 
 using Microsoft::WRL::ComPtr;
@@ -20,7 +21,8 @@ struct State {
     ComPtr<ID3D11BlendState>         blend;
     ComPtr<ID3D11Texture2D>          stencilTex; // Scaleform's masks -- see the header
     ComPtr<ID3D11DepthStencilView>   dsv;
-    uint32_t w = 0, h = 0;
+    uint32_t w = 0, h = 0;      // the layer
+    uint32_t cw = 0, ch = 0;    // the game's canvas
 } g;
 
 std::atomic<bool> g_active{false};
@@ -217,10 +219,41 @@ bool on_canvas(ID3D11RenderTargetView* rtv)
     if (dim != D3D11_RESOURCE_DIMENSION_TEXTURE2D) return false;
     D3D11_TEXTURE2D_DESC d{};
     static_cast<ID3D11Texture2D*>(res.Get())->GetDesc(&d);
-    if (d.Width == g.w && d.Height == g.h) return true;
+    if (d.Width == g.cw && d.Height == g.ch) return true;
     g_offscreenW.store(d.Width, std::memory_order_relaxed);
     g_offscreenH.store(d.Height, std::memory_order_relaxed);
     return false;
+}
+
+// The canvas's viewport and scissor, on the layer's scale. Edges are rounded
+// outwards for the scissor: it must never cut what the game let through.
+void scale_to_layer(ID3D11DeviceContext* ctx, Saved& s)
+{
+    if (g.w == g.cw && g.h == g.ch) return;
+    const float sx = (float)g.w / (float)g.cw, sy = (float)g.h / (float)g.ch;
+    constexpr UINT kMax = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+
+    s.viewportCount = kMax;
+    ctx->RSGetViewports(&s.viewportCount, s.viewport);
+    D3D11_VIEWPORT vp[kMax];
+    for (UINT i = 0; i < s.viewportCount; ++i) {
+        vp[i] = s.viewport[i];
+        vp[i].TopLeftX *= sx; vp[i].Width  *= sx;
+        vp[i].TopLeftY *= sy; vp[i].Height *= sy;
+    }
+    if (s.viewportCount) ctx->RSSetViewports(s.viewportCount, vp);
+
+    s.scissorCount = kMax;
+    ctx->RSGetScissorRects(&s.scissorCount, s.scissor);
+    D3D11_RECT sc[kMax];
+    for (UINT i = 0; i < s.scissorCount; ++i) {
+        sc[i].left   = (LONG)std::floor((float)s.scissor[i].left * sx);
+        sc[i].top    = (LONG)std::floor((float)s.scissor[i].top * sy);
+        sc[i].right  = (LONG)std::ceil((float)s.scissor[i].right * sx);
+        sc[i].bottom = (LONG)std::ceil((float)s.scissor[i].bottom * sy);
+    }
+    if (s.scissorCount) ctx->RSSetScissorRects(s.scissorCount, sc);
+    s.scaled = true;
 }
 
 void release_saved(Saved& s)
@@ -230,6 +263,8 @@ void release_saved(Saved& s)
     if (s.blend) { s.blend->Release(); s.blend = nullptr; }
     if (s.dss)   { s.dss->Release();   s.dss = nullptr; }
     s.rtvCount = 0;
+    s.viewportCount = s.scissorCount = 0;
+    s.scaled = false;
     s.stencil = false;
     s.valid = false;
 }
@@ -240,7 +275,7 @@ void release_all()
     g_drew.store(false);
     g.srv.Reset(); g.srvSrgb.Reset(); g.rtv.Reset(); g.tex.Reset(); g.blend.Reset();
     g.dsv.Reset(); g.stencilTex.Reset();
-    g.w = g.h = 0;
+    g.w = g.h = g.cw = g.ch = 0;
 }
 
 bool build(ID3D11Device* dev, uint32_t w, uint32_t h)
@@ -372,19 +407,25 @@ ID3D11ShaderResourceView* srv_srgb()
     return g_active.load(std::memory_order_acquire) ? g.srvSrgb.Get() : nullptr;
 }
 
-void update(ID3D11Device* dev, uint32_t canvasW, uint32_t canvasH, bool wanted)
+void update(ID3D11Device* dev, uint32_t canvasW, uint32_t canvasH,
+            uint32_t layerW, uint32_t layerH, bool wanted)
 {
-    if (!wanted || !dev || canvasW == 0 || canvasH == 0) {
+    if (!wanted || !dev || canvasW == 0 || canvasH == 0 || layerW == 0 || layerH == 0) {
         if (g.tex) { release_all(); VRLOG("ui layer: released -- UI renders into the frame again"); }
         return;
     }
-    if (g.tex && g.w == canvasW && g.h == canvasH) return;
+    if (g.tex && g.w == layerW && g.h == layerH && g.cw == canvasW && g.ch == canvasH) return;
 
     release_all();
-    if (build(dev, canvasW, canvasH))
+    if (build(dev, layerW, layerH)) {
+        g.cw = canvasW; g.ch = canvasH;
+        if (layerW != canvasW || layerH != canvasH)
+            VRLOG("ui layer: drawn at %ux%u from the game's %ux%u canvas", layerW, layerH,
+                  canvasW, canvasH);
         g_active.store(true, std::memory_order_release);
-    else
+    } else {
         release_all();
+    }
 }
 
 Capture begin_capture(ID3D11DeviceContext* ctx, Saved& saved, bool masksOnly)
@@ -427,6 +468,7 @@ Capture begin_capture(ID3D11DeviceContext* ctx, Saved& saved, bool masksOnly)
     hooks::set_self_targets(false);
     ctx->OMSetBlendState(be ? be->mine.Get() : g.blend.Get(), saved.blendFactor, saved.sampleMask);
     if (useStencil) ctx->OMSetDepthStencilState(se->mine.Get(), saved.stencilRef);
+    scale_to_layer(ctx, saved);
     saved.stencil = useStencil;
     saved.valid = true;
 
@@ -447,6 +489,10 @@ void end_capture(ID3D11DeviceContext* ctx, Saved& saved)
     hooks::set_self_targets(false);
     ctx->OMSetBlendState(saved.blend, saved.blendFactor, saved.sampleMask);
     if (saved.stencil) ctx->OMSetDepthStencilState(saved.dss, saved.stencilRef);
+    if (saved.scaled) {
+        ctx->RSSetViewports(saved.viewportCount, saved.viewportCount ? saved.viewport : nullptr);
+        ctx->RSSetScissorRects(saved.scissorCount, saved.scissorCount ? saved.scissor : nullptr);
+    }
     release_saved(saved);
 }
 

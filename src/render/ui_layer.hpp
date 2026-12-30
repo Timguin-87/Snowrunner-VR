@@ -48,6 +48,15 @@
 // the depth test off -- the depth buffer bound at that point describes the 3D
 // frame, not the UI.
 //
+// AS LARGE AS THE IMAGE SHOWN, not as the game renders. With an upscaler the
+// game's canvas is smaller than the eye images, and the scene is upscaled to
+// them -- but not this layer, which goes to the compositor on its own. At the
+// canvas size the HUD was the one thing left at the render resolution, stretched
+// over its plane. It is vector art, so the draws are simply rasterised larger:
+// the viewport and the scissor are scaled for each one and put back after it.
+// Text comes out of Scaleform's glyph cache, made for the canvas, and gains only
+// what a larger target gives a glyph drawn from it.
+//
 // THE CANVAS ONLY. A UI draw into any other target -- Scaleform's offscreen
 // passes for filters and cached bitmaps -- is left where it was going, so the
 // texture it fills is there when the composite onto the canvas reads it.
@@ -64,7 +73,7 @@ bool active();
 // paying for a blit and a layer to show nothing.
 bool drew_this_frame();
 
-// Size of the capture target (the game's canvas). False when inactive.
+// Size of the capture target (layerW x layerH of update()). False when inactive.
 bool size(uint32_t& w, uint32_t& h);
 
 // Bound state saved across a capture draw. The redirect records into the
@@ -80,6 +89,11 @@ struct Saved {
     ID3D11DepthStencilState* dss = nullptr;
     UINT                     stencilRef = 0;
     bool                     stencil = false;   // ran against the layer's stencil
+    D3D11_VIEWPORT           viewport[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+    D3D11_RECT               scissor[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+    UINT                     viewportCount = 0;
+    UINT                     scissorCount = 0;
+    bool                     scaled = false;    // viewport and scissor were changed
     bool                     valid = false;
 };
 
@@ -116,8 +130,10 @@ ID3D11ShaderResourceView* srv_srgb();
 // `wanted` is the whole gate: xr_mirror.cpp decides whether a quad can be
 // shown at all (session running, HUD not hidden, swapchain healthy), and the
 // capture follows that answer exactly. Releasing the target when it goes false
-// is what puts the UI back into the render.
-void update(ID3D11Device* dev, uint32_t canvasW, uint32_t canvasH, bool wanted);
+// is what puts the UI back into the render. canvasW x canvasH is what the game
+// draws its UI into, layerW x layerH what it is captured at.
+void update(ID3D11Device* dev, uint32_t canvasW, uint32_t canvasH,
+            uint32_t layerW, uint32_t layerH, bool wanted);
 void shutdown();
 
 } // namespace uilayer
