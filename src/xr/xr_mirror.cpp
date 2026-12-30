@@ -3933,6 +3933,38 @@ constexpr uint64_t kDibrIdleMs = 400;
 // so in healthy operation this never exceeds 1; the margin is for the occasional
 // Present with no camera build behind it.
 
+// A CAMERA WITHOUT ITS SUB-PIXEL SHIFT. `proj` is a render's projection (clip =
+// proj * view point), jitter and all, in the two slots that also hold an
+// off-centre eye's shear: what stays is that shear, `eye`'s own, and nothing else.
+//
+// The images the warp moves have no jitter in them -- the TAA, or the upscaler,
+// took it out -- so the cameras it moves them by must have none either. Left in,
+// every reprojected frame lands up to a third of a pixel off, elsewhere each
+// time, and shown in turns with exact ones that is a texture that never holds
+// still. (Rounding to whole pixels in the scatter used to swallow most of it.)
+void steady_projection(int eye, float proj[16])
+{
+    const float w32 = proj[14];
+    proj[2] = proj[6] = 0.0f;
+    if (!offcenter_projection()) return;
+    float tl = 0.0f, tr = 0.0f, tu = 0.0f, td = 0.0f;
+    if (render_eye_frustum_tan(eye, tl, tr, tu, td) &&
+        std::fabs(tl - tr) > 1.0e-6f && std::fabs(td - tu) > 1.0e-6f) {
+        proj[2] = ((tl + tr) / (tl - tr)) * w32;
+        proj[6] = ((td + tu) / (td - tu)) * w32;
+    }
+}
+
+// The same for a whole view-projection.
+void steady_view_proj(int eye, const float view[16], const float viewProj[16], float out[16])
+{
+    float invView[16], proj[16];
+    dibrpolicy::rigid_inverse(view, invView);
+    dibrpolicy::multiply_4x4(viewProj, invView, proj);
+    steady_projection(eye, proj);
+    dibrpolicy::multiply_4x4(proj, view, out);
+}
+
 // Retain `eye`'s just-blitted render (still sitting in g.staging) as its "last
 // real render", for a FUTURE Present's warp when this eye is the stale one.
 // The orientation/frustum stamped alongside it come from THIS eye's OWN
@@ -4008,7 +4040,7 @@ void retain_eye_for_warp(uint32_t eye, ID3D11Texture2D* src = nullptr)
                             g.prevEyeMirrorValid[eye] = true;
                         }
                     }
-                    std::memcpy(g.prevEyeViewProj[eye], viewProj, sizeof(viewProj));
+                    steady_view_proj((int)eye, view, viewProj, g.prevEyeViewProj[eye]);
                     std::memcpy(g.prevEyeView[eye], view, sizeof(view));
                     g.prevEyeProjA[eye] = sd.projA;
                     g.prevEyeProjB[eye] = sd.projB;
@@ -4563,15 +4595,10 @@ bool apply_stale_6dof(uint32_t stale, ID3D11UnorderedAccessView* dstUav,
     // image off (0.62 vs 0.38 principal point on a 14 deg asymmetric headset)
     // and the edges show a displaced copy of the frame. Give the target the
     // stale eye's own shear; scale and depth terms are shared by both eyes.
-    if (offcenter_projection()) {
-        float tl = 0.0f, tr = 0.0f, tu = 0.0f, td = 0.0f;
-        if (render_eye_frustum_tan((int)stale, tl, tr, tu, td) &&
-            std::fabs(tl - tr) > 1.0e-6f && std::fabs(td - tu) > 1.0e-6f) {
-            const float w32 = proj[14];
-            proj[2] = ((tl + tr) / (tl - tr)) * w32;
-            proj[6] = ((td + tu) / (td - tu)) * w32;
-        }
-    }
+    //
+    // And no jitter of the live render's, in either kind of projection: see
+    // steady_projection().
+    steady_projection((int)stale, proj);
 
     // The stale eye is USUALLY the partner of the one just rendered, and used to
     // be assumed to be. It is not on any screen where no camera build runs: the
