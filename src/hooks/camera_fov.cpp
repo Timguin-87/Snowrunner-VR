@@ -107,7 +107,12 @@ bool looks_like_projection(const float* m)
     if (!(m[0] > 0.05f && m[0] < 100.0f)) return false;
     if (!(m[5] > 0.05f && m[5] < 100.0f)) return false;
     if (m[1] != 0.0f || m[2] != 0.0f || m[4] != 0.0f) return false;
-    if (m[6] != 0.0f || m[8] != 0.0f || m[9] != 0.0f) return false;
+    if (m[6] != 0.0f) return false;
+    // OFF-CENTRE projections lean here, the mod's own per-eye ones included
+    // (OffcenterProjection, viewbuild_hook.cpp). Asked for as zero, no camera was
+    // ever found with that setting on, the game kept culling by its own narrow
+    // FOV, and the world vanished at the edges of the view.
+    if (!(m[8] > -1.0f && m[8] < 1.0f) || !(m[9] > -1.0f && m[9] < 1.0f)) return false;
     return true;
 }
 
