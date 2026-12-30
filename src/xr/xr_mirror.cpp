@@ -4556,6 +4556,23 @@ bool apply_stale_6dof(uint32_t stale, ID3D11UnorderedAccessView* dstUav,
     dibrpolicy::rigid_inverse(view, invView);
     dibrpolicy::multiply_4x4(viewProj, invView, proj);
 
+    // OFF-CENTRE: proj is the LIVE camera's, i.e. the eye just rendered, and
+    // its shear (proj[2]/proj[6] over proj[14], the slots PROJ LOCK writes)
+    // is that eye's. The target here is the OTHER eye, whose frustum leans the
+    // opposite way -- left in, every reprojected pixel lands a quarter of the
+    // image off (0.62 vs 0.38 principal point on a 14 deg asymmetric headset)
+    // and the edges show a displaced copy of the frame. Give the target the
+    // stale eye's own shear; scale and depth terms are shared by both eyes.
+    if (offcenter_projection()) {
+        float tl = 0.0f, tr = 0.0f, tu = 0.0f, td = 0.0f;
+        if (render_eye_frustum_tan((int)stale, tl, tr, tu, td) &&
+            std::fabs(tl - tr) > 1.0e-6f && std::fabs(td - tu) > 1.0e-6f) {
+            const float w32 = proj[14];
+            proj[2] = ((tl + tr) / (tl - tr)) * w32;
+            proj[6] = ((td + tu) / (td - tu)) * w32;
+        }
+    }
+
     // The stale eye is USUALLY the partner of the one just rendered, and used to
     // be assumed to be. It is not on any screen where no camera build runs: the
     // applied-eye record freezes there while the Present hook keeps advancing
