@@ -452,7 +452,15 @@ bool ensure_context(int eye, int version, uint32_t w, uint32_t h, uint32_t ow, u
     e.backend.header.pNext = &e.api.header;
     e.api.header.pNext     = pin ? &e.pin.header : nullptr;
 
-    const ffxReturnCode_t r = g.create(&e.ctx, &e.up.header, nullptr);
+    ffxReturnCode_t r = g.create(&e.ctx, &e.up.header, nullptr);
+    // AN UPSCALER DLL OLDER THAN THE HEADERS this was built with -- 4.1.1 beside a
+    // mod built for 4.1.2 -- turns the version down as a bad parameter, FSR 4 with
+    // it. The structures have not changed between them, so ask again without it.
+    if (r == FFX_API_RETURN_ERROR_PARAMETER) {
+        e.ctx = nullptr;
+        e.backend.header.pNext = pin ? &e.pin.header : nullptr;
+        r = g.create(&e.ctx, &e.up.header, nullptr);
+    }
     if (r != FFX_API_RETURN_OK || !e.ctx) {
         e.ctx = nullptr;
         set_why("creating FSR for eye %d at %ux%u -> %ux%u failed (%u)", eye & 1, w, h, ow, oh,
