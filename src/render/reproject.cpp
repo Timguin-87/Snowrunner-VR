@@ -31,7 +31,7 @@ namespace {
 // its coordinate only where its key matches the winner. Ties (two surfaces at
 // the same quantised depth) resolve arbitrarily between equals, which is
 // exactly what a single-pass InterlockedMax would have done anyway.
-// Two literals: VS 2022's compiler refuses one over 16 KB (C2026).
+// Three literals: VS 2022's compiler refuses one over 16 KB (C2026).
 const char kHlsl[] = R"(
 cbuffer P : register(b0)
 {
@@ -252,10 +252,11 @@ bool to_ndc(float4x4 m, float4 world, out float3 ndc)
     return true;
 }
 )" R"(
-// Returns false when this source pixel has nothing to contribute.
-bool project(uint2 p, out int2 dst, out uint key)
+// Where source pixel p lands, in destination pixels and before any rounding.
+// Returns false when it has nothing to contribute.
+bool project_exact(uint2 p, out float2 dp, out uint key)
 {
-    dst = int2(0, 0);
+    dp = float2(0.0f, 0.0f);
     key = 0u;
 
     float d = SrcDepth[depth_px(p)].r;
@@ -348,19 +349,25 @@ bool project(uint2 p, out int2 dst, out uint key)
     if (!(ndc.z > 0.0f) || ndc.z > 1.0f) return false;
     if (abs(ndc.x) > 1.0f || abs(ndc.y) > 1.0f) return false;
 
-    float2 dp = float2((ndc.x * 0.5f + 0.5f) * texSize.x - 0.5f,
-                       (0.5f - ndc.y * 0.5f) * texSize.y - 0.5f);
+    dp = float2((ndc.x * 0.5f + 0.5f) * texSize.x - 0.5f,
+                (0.5f - ndc.y * 0.5f) * texSize.y - 0.5f);
     if (!(dp.x > -1.0f) || !(dp.y > -1.0f)) return false;   // false for NaN too
-
-    dst = int2(round(dp.x), round(dp.y));
-    if (dst.x < 0 || dst.y < 0 ||
-        dst.x >= (int)texSize.x || dst.y >= (int)texSize.y) return false;
 
     // Nearer must win, and in reverse-Z nearer is LARGER, so the depth maps
     // straight onto InterlockedMax with no inversion. +1 so a real hit is never
     // the 0 that means "nothing written".
     key = (uint)(saturate(ndc.z) * 16777215.0f) + 1u;
     return true;
+}
+
+// ...and the pixel that is: the one the scatter writes.
+bool project(uint2 p, out int2 dst, out uint key)
+{
+    float2 dp;
+    dst = int2(0, 0);
+    if (!project_exact(p, dp, key)) return false;
+    dst = int2(round(dp.x), round(dp.y));
+    return dst.x >= 0 && dst.y >= 0 && dst.x < (int)texSize.x && dst.y < (int)texSize.y;
 }
 
 // CRACKS. A forward scatter leaves a destination unreached wherever the surface
@@ -431,6 +438,7 @@ uint2 unpack_src(uint packed)
     return uint2((packed & 0xFFFFu) - 1u, (packed >> 16) - 1u);
 }
 
+)" R"(
 // SEE-THROUGH CRACKS. A surface coming closer is drawn larger than it was, so
 // its scatter leaves a grid of one-pixel gaps across it -- and where the
 // background beside it shifts less, background pixels land in those gaps and
@@ -473,22 +481,92 @@ uint2 crack_step(uint2 src, int2 at, int2 from)
     return stepped;
 }
 
-// What destination pixel `at` shows of source pixel src: the source itself,
-// except mirror glass, which shows what the rotation-only base has at `at` when
-// that is glass in the retained frame too (housing_motion()).
+// BETWEEN THE PIXELS. The scatter rounds each source to the nearest destination
+// pixel, and copying the source's colour there put it up to half a pixel off --
+// a different amount for every surface, and changing with every frame. In
+// Alternate Eye each eye shows such a frame every second Present, so fine detail
+// trembled and lost its edge against the exact frames in between. The scatter
+// still decides WHICH surface a pixel shows; the colour is then read where that
+// surface really is.
+//
+// Catmull-Rom, held inside the four nearest pixels' range so it cannot ring.
+// Bilinear would do for the position and soften every second frame, which is the
+// same tremble by another road. Pixels of another surface -- 3% in depth, or the
+// other side of a mirror's edge -- are left out: across an edge what remains is
+// a bilinear of this surface's own pixels, down to the source alone.
+bool same_surface(int2 q, uint2 src, float dSrc, bool glass)
+{
+    if (q.x < 0 || q.y < 0 || q.x >= (int)texSize.x || q.y >= (int)texSize.y) return false;
+    const uint2 mq = depth_px(uint2(q));
+    return abs(SrcDepth[mq].r - dSrc) <= 0.03f * dSrc + 1.0e-7f && is_glass(mq) == glass;
+}
+
+float4 cubic_weights(float t)
+{
+    const float t2 = t * t, t3 = t2 * t;
+    return float4(-0.5f * t3 + t2 - 0.5f * t, 1.5f * t3 - 2.5f * t2 + 1.0f,
+                  -1.5f * t3 + 2.0f * t2 + 0.5f * t, 0.5f * t3 - 0.5f * t2);
+}
+
+// The retained colour at `pos` (pixel centres on whole numbers), of the surface
+// that source pixel src shows.
+float4 colour_at(float2 pos, uint2 src)
+{
+    const int2   b = int2(floor(pos));
+    const float2 f = pos - float2(b);
+    if (f.x < 0.004f && f.y < 0.004f) return SrcColor[uint2(clamp(b, int2(0, 0), int2(texSize) - 1))];
+
+    const uint2 ms    = depth_px(src);
+    const float dSrc  = SrcDepth[ms].r;
+    const bool  glass = is_glass(ms);
+    float4 lo = 1.0e9f, hi = -1.0e9f, sum = 0.0f;
+    float  wsum = 0.0f;
+    bool   whole = true;
+    [unroll] for (int j = 0; j < 2; ++j) {
+        [unroll] for (int i = 0; i < 2; ++i) {
+            const int2 q = b + int2(i, j);
+            if (!same_surface(q, src, dSrc, glass)) { whole = false; continue; }
+            const float4 c = SrcColor[uint2(q)];
+            const float  w = (i ? f.x : 1.0f - f.x) * (j ? f.y : 1.0f - f.y);
+            lo = min(lo, c); hi = max(hi, c);
+            sum += c * w; wsum += w;
+        }
+    }
+    if (!whole) return wsum > 0.05f ? sum / wsum : SrcColor[src];
+
+    const float4 wx = cubic_weights(f.x), wy = cubic_weights(f.y);
+    float4 c = 0.0f;
+    [unroll] for (int y = 0; y < 4; ++y)
+        [unroll] for (int x = 0; x < 4; ++x)
+            c += SrcColor[uint2(clamp(b + int2(x - 1, y - 1), int2(0, 0), int2(texSize) - 1))]
+                 * (wx[x] * wy[y]);
+    return clamp(c, lo, hi);
+}
+
+// What destination pixel `at` shows of source pixel src: the surface src is on,
+// read where `at` falls on it -- except mirror glass, which shows what the
+// rotation-only base has at `at` when that is glass in the retained frame too
+// (housing_motion()).
 float4 source_colour(uint2 src, uint2 at)
 {
-    uint2 from = src;
     if (hasMotion > 0.5f && rotH0.w > 0.5f && is_glass(depth_px(src))) {
         const float3 pt = float3((float2(at) + 0.5f) / texSize, 1.0f);
         const float w = dot(rotH2.xyz, pt);
         const float2 uv = float2(dot(rotH0.xyz, pt), dot(rotH1.xyz, pt)) / max(w, 1.0e-5f);
         const int2 s = int2(floor(uv * texSize));
         if (w > 1.0e-5f && s.x >= 0 && s.y >= 0 && s.x < (int)texSize.x && s.y < (int)texSize.y) {
-            if (is_glass(depth_px(uint2(s)))) from = uint2(s);
+            if (is_glass(depth_px(uint2(s)))) return colour_at(uv * texSize - 0.5f, uint2(s));
         }
+        return SrcColor[src];
     }
-    return SrcColor[from];
+    // Between two frames the picture's scale barely changes, so a step in the
+    // destination is the same step in the source.
+    float2 dp;
+    uint   key;
+    if (!project_exact(src, dp, key)) return SrcColor[src];
+    const float2 off = float2(at) - dp;
+    if (abs(off.x) > 1.5f || abs(off.y) > 1.5f) return SrcColor[src];
+    return colour_at(float2(src) + off, src);
 }
 
 // THE MOTION-VECTOR OVERLAY (motion_overlay.hpp): the colour from source pixel
